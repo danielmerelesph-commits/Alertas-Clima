@@ -1,0 +1,41 @@
+name: Alertas de clima
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Mandar solo un mensaje de prueba"
+        type: boolean
+        default: false
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restaurar estado
+        uses: actions/cache/restore@v4
+        with:
+          path: ultimos_avisos.json
+          key: estado-${{ github.run_id }}
+          restore-keys: estado-
+
+      - name: Revisar clima y avisar
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python alertas_clima.py ${{ inputs.test && '--test' || '' }}
+
+      - name: Guardar estado
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ultimos_avisos.json
+          key: estado-${{ github.run_id }}
