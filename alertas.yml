@@ -43,10 +43,13 @@ jobs:
           ACCION: ${{ inputs.accion }}
         run: |
           if [ "$PROGRAMACION" = "0 11 * * *" ] || [ "$ACCION" = "pronostico" ]; then
+            pip install -q netCDF4 numpy
             python alertas_clima.py --pronostico
           elif [ "$PROGRAMACION" = "0 16 * * *" ] || [ "$ACCION" = "actualizacion" ]; then
+            pip install -q netCDF4 numpy
             python alertas_clima.py --pronostico --actualizacion
           elif [ "$ACCION" = "prueba" ]; then
+            pip install -q netCDF4 numpy
             python alertas_clima.py --test
           else
             python alertas_clima.py
