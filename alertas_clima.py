@@ -369,22 +369,25 @@ def leer_instante(ruta, idx=None):
 
 
 def obtener_series(ciclo, leads):
-    """Descarga los archivos horarios y devuelve {lead: valores en el punto de Posadas}."""
+    """Descarga los archivos horarios y devuelve {lead: valores en el punto de Posadas}.
+
+    Las descargas van en paralelo, pero la lectura de los archivos NetCDF se hace de a uno
+    en el hilo principal: la libreria netCDF4/HDF5 no es segura entre hilos (se cuelga).
+    """
+    resultados, idx = {}, None
     with tempfile.TemporaryDirectory() as tmp:
-        def bajar_y_leer(lead, idx):
+        def bajar(lead):
             ruta = os.path.join(tmp, f"{lead:03d}.nc")
             descargar_archivo(url_wrf(ciclo, lead), ruta)
-            try:
-                return leer_instante(ruta, idx)
-            finally:
-                if os.path.exists(ruta):
-                    os.remove(ruta)
+            return ruta
 
-        primero, idx = bajar_y_leer(leads[0], None)
-        resultados = {leads[0]: primero}
-        resto = leads[1:]
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            for lead, (datos, _) in zip(resto, ex.map(lambda l: bajar_y_leer(l, idx), resto)):
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for lead, ruta in zip(leads, ex.map(bajar, leads)):
+                try:
+                    datos, idx = leer_instante(ruta, idx)
+                finally:
+                    if os.path.exists(ruta):
+                        os.remove(ruta)
                 resultados[lead] = datos
     return resultados, idx
 
@@ -444,7 +447,7 @@ def armar_texto(series, leads, horas, ciclo, desde, actualizacion):
 
     temps = [por_hora[h]["T2"] for h in horas if h < 24 and por_hora[h]["T2"] is not None]
     if temps:
-        lineas.append(f"🌡️ Temperatura: {_num(min(temps))} a {_num(max(temps))} °C")
+        lineas.append(f"🌡️ Temperatura: {_rango(min(temps), max(temps)).replace('–', ' a ')} °C")
 
     hay_bloques = False
     for nombre, ini, fin in BLOQUES:
@@ -550,6 +553,11 @@ def diagnostico():
 # ======================= Principal =======================
 
 def main():
+    try:
+        sys.stdout.reconfigure(line_buffering=True)   # que el registro no se pierda si algo se cuelga
+    except Exception:
+        pass
+
     if "--diagnostico" in sys.argv:
         diagnostico()
         return
