@@ -13,7 +13,9 @@ Uso:
     python alertas_clima.py                # revisa alertas oficiales y avisa si hay nuevas
     python alertas_clima.py --pronostico   # publica el pronostico del dia (8 AM)
     python alertas_clima.py --pronostico --actualizacion   # actualizacion (13 hs)
-    python alertas_clima.py --test         # mensaje de prueba
+    python alertas_clima.py --actuales     # publica las condiciones actuales
+    python alertas_clima.py --test         # mensaje de prueba + diagnostico de datos del SMN
+    python alertas_clima.py --diagnostico  # solo el diagnostico (no manda nada al canal)
 """
 
 import json
@@ -189,13 +191,24 @@ def alertas_smn():
         except Exception as e:
             print(f"SMN alertas: no pude leer {feed} ({e})")
             continue
+        muestra = " ".join(texto[:300].split())
+        print(f"SMN alertas: {feed} -> {len(texto)} caracteres. Muestra: {muestra}")
         if "<alert" in texto[:2000] and "urn:oasis:names:tc:emergency:cap" in texto[:3000]:
             directos.append(texto)
-        enlaces += re.findall(r"https?://[^\s\"'<>]+?\.xml", texto)
+        candidatos = re.findall(r"[^\s\"'<>=]*CAP_[^\s\"'<>]*?\.xml", texto)
+        candidatos += re.findall(r"<link[^>]*>\s*(?:<!\[CDATA\[)?\s*([^<\s\]]+)", texto)
+        candidatos += re.findall(r"<link[^>]+href=[\"']([^\"']+)", texto)
+        candidatos += re.findall(r"<guid[^>]*>\s*(?:<!\[CDATA\[)?\s*(https?://[^<\s\]]+)", texto)
+        for c in candidatos:
+            u = urllib.parse.urljoin(feed, c.strip())
+            if u.startswith("http") and u != feed:
+                enlaces.append(u)
 
-    enlaces = sorted(set(enlaces), key=lambda u: u.rsplit("/", 1)[-1], reverse=True)
-    enlaces = [u for u in enlaces if "/CAP_" in u][:MAX_ALERTAS_SMN_A_LEER]
-    print(f"SMN alertas: {len(enlaces)} archivos CAP encontrados en los feeds.")
+    unicos = sorted(set(enlaces), key=lambda u: u.rsplit("/", 1)[-1], reverse=True)
+    con_cap = [u for u in unicos if "CAP_" in u]
+    otros = [u for u in unicos if "CAP_" not in u]
+    enlaces = (con_cap + otros)[:MAX_ALERTAS_SMN_A_LEER]
+    print(f"SMN alertas: {len(enlaces)} enlaces para revisar en los feeds ({len(con_cap)} con nombre CAP_).")
 
     cruda = []
     for texto in directos:
@@ -360,6 +373,154 @@ def pronostico_diario(actualizacion=False):
     print("Pronostico enviado.")
 
 
+
+# ======================= Condiciones actuales =======================
+
+def _buscar(data, *claves):
+    """Busca una clave en la respuesta y, si no esta, dentro del bloque 'weather'."""
+    v = _primero(data, *claves)
+    if v is None and isinstance(data.get("weather"), dict):
+        v = _primero(data["weather"], *claves)
+    return v
+
+
+def resumir_actuales(data, nombre):
+    """Arma el texto de condiciones actuales. None si no reconoce el formato."""
+    if isinstance(data, list) and data:
+        data = data[0]
+    if not isinstance(data, dict):
+        return None
+
+    temp = _buscar(data, "temperature", "temp", "temp_c")
+    sens = _buscar(data, "feels_like", "st", "thermal_sensation", "sensacion_termica")
+    hum = _buscar(data, "humidity", "hum", "humedad")
+    pres = _buscar(data, "pressure", "pres", "presion")
+    vis = _buscar(data, "visibility", "visibilidad")
+    desc = _buscar(data, "description", "desc")
+
+    viento = data.get("wind") if isinstance(data.get("wind"), dict) else {}
+    vel = _primero(viento, "speed", "velocity", "velocidad") or _buscar(data, "wind_speed")
+    direc = _primero(viento, "direction", "deg", "direccion") or _buscar(data, "wind_direction", "wind_deg")
+    rafaga = _primero(viento, "gust", "gusts", "rafaga") or _buscar(data, "wind_gust")
+
+    lineas = [f"🌤️ Condiciones actuales según el SMN - {nombre}"]
+    if temp is not None:
+        extra = f" (sensación {sens} °C)" if sens is not None else ""
+        lineas.append(f"🌡️ {temp} °C{extra}")
+    if desc:
+        lineas.append(f"☁️ {desc}")
+    if vel is not None:
+        txt = f"💨 Viento {vel} km/h"
+        if direc is not None:
+            txt += f" ({direc})"
+        if rafaga is not None:
+            txt += f", ráfagas {rafaga} km/h"
+        lineas.append(txt)
+    if hum is not None:
+        lineas.append(f"💧 Humedad {hum} %")
+    if pres is not None:
+        lineas.append(f"🔽 Presión {pres} hPa")
+    if vis is not None:
+        lineas.append(f"👁️ Visibilidad {vis}")
+
+    if len(lineas) == 1:
+        return None
+    lineas.append("Fuente: Servicio Meteorológico Nacional (smn.gob.ar)")
+    return "\n".join(lineas)
+
+
+def condiciones_actuales():
+    try:
+        token = obtener_token()
+        loc_id, nombre = ubicar(token)
+        data = api_smn(f"/weather/location/{loc_id}", token)
+    except Exception as e:
+        print(f"Condiciones actuales: {e}")
+        sys.exit(1)
+
+    texto = resumir_actuales(data, nombre)
+    if not texto:
+        print("Condiciones actuales: no pude interpretar la respuesta del SMN. Primeros datos:")
+        print(json.dumps(data, ensure_ascii=False)[:2000])
+        sys.exit(1)
+
+    enviar_telegram(texto)
+    print("Condiciones actuales enviadas.")
+
+
+# ======================= Diagnostico =======================
+
+def esquema(obj, nivel=0, max_nivel=4):
+    """Resumen compacto de una respuesta JSON: nombres de campos y un ejemplo de cada valor."""
+    sangria = "  " * nivel
+    lineas = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, (dict, list)) and nivel < max_nivel:
+                lineas.append(f"{sangria}{k}:")
+                lineas += esquema(v, nivel + 1, max_nivel)
+            else:
+                lineas.append(f"{sangria}{k}: {str(v)[:60]}")
+    elif isinstance(obj, list):
+        lineas.append(f"{sangria}[lista de {len(obj)} elementos] primer elemento:")
+        if obj:
+            lineas += esquema(obj[0], nivel + 1, max_nivel)
+    else:
+        lineas.append(f"{sangria}{str(obj)[:60]}")
+    return lineas
+
+
+def diagnostico():
+    """Muestra en el registro que datos entrega el SMN. No publica nada en el canal."""
+    print("\n===== DIAGNOSTICO DE DATOS DEL SMN =====")
+
+    print("\n[1] Token de la web del SMN")
+    token = None
+    try:
+        token = obtener_token()
+        print("OK: token obtenido.")
+    except Exception as e:
+        print(f"FALLO: {e}")
+
+    if token:
+        print("\n[2] Ubicacion de Posadas en el SMN")
+        loc_id = None
+        try:
+            loc_id, nombre = ubicar(token)
+            print(f"OK: id={loc_id}, nombre={nombre}")
+        except (Exception, SystemExit) as e:
+            print(f"FALLO: {e}")
+
+        if loc_id:
+            print("\n[3] Pronostico (campos que entrega el SMN)")
+            try:
+                data = api_smn(f"/forecast/location/{loc_id}", token)
+                print("\n".join(esquema(data)))
+                print("--- texto crudo (primeros 1500 caracteres) ---")
+                print(json.dumps(data, ensure_ascii=False)[:1500])
+                print("--- como quedaria el mensaje de las 8 ---")
+                print(resumir_pronostico(data, nombre) or "No pude armarlo con este formato.")
+            except (Exception, SystemExit) as e:
+                print(f"FALLO: {e}")
+
+            print("\n[4] Condiciones actuales (si el SMN las ofrece)")
+            try:
+                actual = api_smn(f"/weather/location/{loc_id}", token)
+                print("\n".join(esquema(actual)))
+            except (Exception, SystemExit) as e:
+                print(f"No disponible: {e}")
+
+    print("\n[5] Alertas oficiales (CAP)")
+    try:
+        vigentes = alertas_smn()
+        for mensaje in vigentes.values():
+            print("---")
+            print(mensaje)
+    except Exception as e:
+        print(f"FALLO: {e}")
+    print("\n===== FIN DEL DIAGNOSTICO =====")
+
+
 # ======================= Principal =======================
 
 def main():
@@ -369,8 +530,13 @@ def main():
     if "--test" in sys.argv:
         enviar_telegram("✅ Prueba: el bot de alertas del clima funciona.")
         print("Mensaje de prueba enviado.")
+        diagnostico()
+    elif "--diagnostico" in sys.argv:
+        diagnostico()
     elif "--pronostico" in sys.argv:
         pronostico_diario("--actualizacion" in sys.argv)
+    elif "--actuales" in sys.argv:
+        condiciones_actuales()
     else:
         revisar_alertas()
 
