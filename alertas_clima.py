@@ -321,7 +321,13 @@ def descargar_archivo(url, destino):
 
 
 def abrir_nc(ruta):
-    import netCDF4
+    try:
+        import netCDF4
+    except ImportError:
+        import subprocess
+        print("Instalando netCDF4 (solo la primera vez en cada ejecucion)...")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "netCDF4", "numpy"], check=True)
+        import netCDF4
     return netCDF4.Dataset(ruta)
 
 
