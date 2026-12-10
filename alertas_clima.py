@@ -1,37 +1,42 @@
 """
-Bot de clima para guardavidas (Posadas, Misiones) con datos del
+Bot de clima para guardavidas (Posadas, Misiones) con datos oficiales del
 Servicio Meteorologico Nacional (SMN).
 
-Dos funciones:
-  1. Alertas oficiales del SMN (formato CAP): avisa si Posadas esta dentro de la zona.
-  2. Pronostico diario (se publica a las 8 AM con --pronostico), tomado de la API
-     que usa la propia pagina smn.gob.ar.
+Fuentes (las dos son publicas y oficiales del SMN):
+  1. Alertas meteorologicas en formato CAP (ssl.smn.gob.ar).
+  2. Pronostico del modelo numerico WRF del SMN (datos abiertos en AWS, resolucion 4 km):
+     temperatura, viento y lluvia hora por hora para el punto de Posadas.
 
 Uso:
     export TELEGRAM_TOKEN="123456:ABC..."
     export TELEGRAM_CHAT_ID="-1005841011134"
-    python alertas_clima.py                # revisa alertas oficiales y avisa si hay nuevas
-    python alertas_clima.py --pronostico   # publica el pronostico del dia (8 AM)
+    python alertas_clima.py                                # revisa alertas oficiales
+    python alertas_clima.py --pronostico                   # pronostico del dia (8 AM)
     python alertas_clima.py --pronostico --actualizacion   # actualizacion (13 hs)
-    python alertas_clima.py --actuales     # publica las condiciones actuales
-    python alertas_clima.py --test         # mensaje de prueba + diagnostico de datos del SMN
-    python alertas_clima.py --diagnostico  # solo el diagnostico (no manda nada al canal)
+    python alertas_clima.py --test                         # mensaje de prueba + diagnostico
+    python alertas_clima.py --diagnostico                  # solo diagnostico (no manda nada)
+
+El pronostico necesita:  pip install netCDF4 numpy
 """
 
 import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
-import urllib.request
 import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from math import cos, radians, sqrt
 from pathlib import Path
 
 # ---------- Configuracion ----------
 LAT, LON = -27.3671, -55.8961        # Posadas, Misiones
+NOMBRE_LUGAR = "Posadas"
 ARCHIVO_ESTADO = Path(__file__).with_name("ultimos_avisos.json")
 
 # Alertas oficiales (CAP)
@@ -43,11 +48,10 @@ MAX_ALERTAS_SMN_A_LEER = 40
 PALABRAS_ZONA = ("misiones", "posadas")
 URL_ALERTAS_SMN = "https://www.smn.gob.ar/alertas"
 
-# Pronostico (API que usa la web del SMN; no es una API oficial y puede cambiar)
-PAGINA_SMN = "https://www.smn.gob.ar/"
-API_SMN = "https://ws1.smn.gob.ar/v1"
-LOCATION_ID_SMN = None   # si conoces el id de Posadas en el SMN, ponelo aca (ej. 1234)
-NOMBRE_LUGAR = "Posadas"
+# Pronostico: modelo WRF del SMN en datos abiertos de AWS
+BUCKET_WRF = "https://smn-ar-wrf.s3-us-west-2.amazonaws.com"
+VARIABLES = ("T2", "HR2", "magViento10", "dirViento10", "PP")
+BLOQUES = (("Mañana", 6, 12), ("Tarde", 12, 19), ("Noche", 19, 24))  # horas locales
 # -----------------------------------
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -56,6 +60,7 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 NS = {"cap": "urn:oasis:names:tc:emergency:cap:1.2"}
 CABECERAS = {"User-Agent": "Mozilla/5.0 (alertas-clima-guardavidas)"}
 SEVERIDAD = {"Minor": "Leve", "Moderate": "Moderada", "Severe": "Severa", "Extreme": "Extrema"}
+UTC = timezone.utc
 HUSO_ARG = timezone(timedelta(hours=-3))
 
 
@@ -83,15 +88,6 @@ def cargar_estado():
 
 def guardar_estado(estado):
     ARCHIVO_ESTADO.write_text(json.dumps(estado))
-
-
-def _primero(d, *claves):
-    """Primer valor no vacio de un dict entre varias claves posibles."""
-    if isinstance(d, dict):
-        for c in claves:
-            if d.get(c) not in (None, ""):
-                return d[c]
-    return None
 
 
 # ======================= Alertas oficiales (CAP) =======================
@@ -150,7 +146,7 @@ def leer_cap(xml_texto):
         return []
 
     ident = _texto(raiz, "identifier")
-    ahora = datetime.now(timezone.utc)
+    ahora = datetime.now(UTC)
     resultado = []
 
     for info in raiz.findall("cap:info", NS):
@@ -260,106 +256,230 @@ def revisar_alertas():
     guardar_estado(estado)
 
 
-# ======================= Pronostico diario =======================
+# ======================= Pronostico (modelo WRF del SMN) =======================
 
-def obtener_token():
-    """La web del SMN guarda un token en su codigo; la API lo pide en cada consulta."""
-    html = descargar(PAGINA_SMN)
-    m = re.search(r"localStorage\.setItem\(\s*['\"]token['\"]\s*,\s*['\"]([^'\"]+)['\"]", html)
-    if not m:
-        raise RuntimeError(
-            "No encontre el token en smn.gob.ar (la pagina cambio o bloqueo el acceso automatico)."
-        )
-    return m.group(1)
+def url_wrf(ciclo, lead):
+    """Archivo horario del modelo: ciclo (datetime UTC 00 o 12) y hora de pronostico."""
+    return (f"{BUCKET_WRF}/DATA/WRF/DET/{ciclo:%Y/%m/%d/%H}/"
+            f"WRFDETAR_01H_{ciclo:%Y%m%d_%H}_{lead:03d}.nc")
 
 
-def api_smn(ruta, token):
-    ultimo_error = None
-    for esquema in ("JWT", "Bearer"):
+def instantes_locales(desde):
+    """Horas locales (Argentina) de hoy desde 'desde' hasta las 24 (= 00 de manana)."""
+    hoy = datetime.now(HUSO_ARG).date()
+    base = datetime(hoy.year, hoy.month, hoy.day, tzinfo=HUSO_ARG)
+    return [base + timedelta(hours=h) for h in range(desde, 25)]
+
+
+def ciclos_candidatos(ahora_utc):
+    """Ciclos 00 y 12 UTC, del mas reciente al mas viejo."""
+    base = ahora_utc.replace(minute=0, second=0, microsecond=0)
+    base = base.replace(hour=12 if base.hour >= 12 else 0)
+    return [base - timedelta(hours=12 * k) for k in range(4)]
+
+
+def lead_de(instante, ciclo):
+    return int((instante.astimezone(UTC) - ciclo).total_seconds() // 3600)
+
+
+def tamano_remoto(url):
+    """Tamano en bytes si el archivo existe, None si no."""
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers=CABECERAS)
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return int(r.headers.get("Content-Length", 0))
+    except Exception:
+        return None
+
+
+def elegir_ciclo(instantes):
+    """Primer ciclo (el mas nuevo) que ya tiene publicadas todas las horas necesarias."""
+    for ciclo in ciclos_candidatos(datetime.now(UTC)):
+        leads = [lead_de(i, ciclo) for i in instantes]
+        if min(leads) < 1 or max(leads) > 72:
+            continue
+        if tamano_remoto(url_wrf(ciclo, max(leads))) is not None:
+            return ciclo, leads
+    return None, None
+
+
+def descargar_archivo(url, destino):
+    req = urllib.request.Request(url, headers=CABECERAS)
+    for intento in range(2):
         try:
-            texto = descargar(API_SMN + ruta, {"Authorization": f"{esquema} {token}"})
-            return json.loads(texto)
-        except urllib.error.HTTPError as e:
-            ultimo_error = f"HTTP {e.code} en {ruta}"
-            if e.code not in (401, 403):
-                break
-        except Exception as e:
-            ultimo_error = f"{type(e).__name__}: {e}"
-            break
-    raise RuntimeError(f"Fallo la API del SMN: {ultimo_error}")
+            with urllib.request.urlopen(req, timeout=90) as r, open(destino, "wb") as f:
+                while True:
+                    bloque = r.read(1 << 20)
+                    if not bloque:
+                        break
+                    f.write(bloque)
+            return
+        except Exception:
+            if intento == 1:
+                raise
+            time.sleep(2)
 
 
-def ubicar(token):
-    if LOCATION_ID_SMN:
-        return str(LOCATION_ID_SMN), NOMBRE_LUGAR
-    data = api_smn(f"/georef/location/coord?lat={LAT}&lon={LON}", token)
-    if isinstance(data, list) and data:
-        data = data[0]
-    loc_id = _primero(data, "id", "location_id")
-    if loc_id is None:
-        print("No pude sacar el id de la ubicacion. Respuesta del SMN:")
-        print(json.dumps(data, ensure_ascii=False)[:1500])
-        sys.exit(1)
-    return str(loc_id), _primero(data, "name", "nombre") or NOMBRE_LUGAR
+def abrir_nc(ruta):
+    import netCDF4
+    return netCDF4.Dataset(ruta)
 
 
-def _descripcion(periodo):
-    if not isinstance(periodo, dict):
+def punto_mas_cercano(ds):
+    """(fila, columna, lat, lon, distancia_km) del punto de la grilla mas cercano a Posadas."""
+    import numpy as np
+    lat = np.ma.filled(ds.variables["lat"][:], np.nan).astype("float64")
+    lon = np.ma.filled(ds.variables["lon"][:], np.nan).astype("float64")
+    if lat.ndim == 3:
+        lat, lon = lat[0], lon[0]
+    if lat.ndim == 1:                      # grilla regular
+        j = int(np.nanargmin(np.abs(lat - LAT)))
+        i = int(np.nanargmin(np.abs(lon - LON)))
+        d2 = (lat[j] - LAT) ** 2 + ((lon[i] - LON) * cos(radians(LAT))) ** 2
+        return j, i, float(lat[j]), float(lon[i]), 111.19 * sqrt(d2)
+    d = (lat - LAT) ** 2 + ((lon - LON) * cos(radians(LAT))) ** 2
+    j, i = np.unravel_index(np.nanargmin(d), d.shape)
+    return int(j), int(i), float(lat[j, i]), float(lon[j, i]), 111.19 * sqrt(float(d[j, i]))
+
+
+def _valor(ds, nombre, j, i):
+    import numpy as np
+    v = ds.variables.get(nombre)
+    if v is None:
         return None
-    w = periodo.get("weather")
-    if isinstance(w, dict):
-        return _primero(w, "description", "desc", "text")
-    return _primero(periodo, "description", "desc", "text", "weather")
+    x = v[0, j, i] if v.ndim == 3 else v[j, i]
+    f = float(np.ma.filled(x, np.nan))
+    return None if f != f else f
 
 
-def resumir_pronostico(data, nombre, actualizacion=False):
-    """Arma el texto del dia a partir de la respuesta del SMN. None si no entiende el formato."""
-    dias = _primero(data, "forecast", "forecasts", "days") if isinstance(data, dict) else data
-    if not isinstance(dias, list) or not dias:
+def leer_instante(ruta, idx=None):
+    ds = abrir_nc(ruta)
+    try:
+        if idx is None:
+            idx = punto_mas_cercano(ds)
+        return {v: _valor(ds, v, idx[0], idx[1]) for v in VARIABLES}, idx
+    finally:
+        ds.close()
+
+
+def obtener_series(ciclo, leads):
+    """Descarga los archivos horarios y devuelve {lead: valores en el punto de Posadas}."""
+    with tempfile.TemporaryDirectory() as tmp:
+        def bajar_y_leer(lead, idx):
+            ruta = os.path.join(tmp, f"{lead:03d}.nc")
+            descargar_archivo(url_wrf(ciclo, lead), ruta)
+            try:
+                return leer_instante(ruta, idx)
+            finally:
+                if os.path.exists(ruta):
+                    os.remove(ruta)
+
+        primero, idx = bajar_y_leer(leads[0], None)
+        resultados = {leads[0]: primero}
+        resto = leads[1:]
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for lead, (datos, _) in zip(resto, ex.map(lambda l: bajar_y_leer(l, idx), resto)):
+                resultados[lead] = datos
+    return resultados, idx
+
+
+def cardinal(grados):
+    puntos = ("N", "NE", "E", "SE", "S", "SO", "O", "NO")
+    return puntos[int((grados % 360 + 22.5) // 45) % 8]
+
+
+def _num(x):
+    return f"{x:.0f}"
+
+
+def _rango(a, b):
+    """'22–29' o '22' si ambos valores redondean igual."""
+    return _num(a) if _num(a) == _num(b) else f"{_num(a)}–{_num(b)}"
+
+
+def resumir_bloque(nombre, ini, fin, desde, por_hora):
+    """Texto de un tramo del dia, o None si ya paso / no hay datos."""
+    inst = [por_hora[h] for h in range(max(ini, desde), fin) if h in por_hora]
+    if not inst:
         return None
-    hoy = dias[0]
 
+    temps = [d["T2"] for d in inst if d["T2"] is not None]
+    vientos = [(d["magViento10"] * 3.6, d["dirViento10"]) for d in inst if d["magViento10"] is not None]
+    lluvias = [por_hora[h]["PP"] for h in range(max(ini + 1, desde + 1), fin + 1)
+               if h in por_hora and por_hora[h]["PP"] is not None]
+
+    partes = []
+    if temps:
+        partes.append(f"{_rango(min(temps), max(temps))} °C")
+    if vientos:
+        vmin = min(v for v, _ in vientos)
+        vmax, dmax = max(vientos, key=lambda x: x[0])
+        txt = f"viento {_rango(vmin, vmax)} km/h"
+        if dmax is not None:
+            txt += f" del {cardinal(dmax)}"
+        partes.append(txt)
+    total = sum(lluvias)
+    if total < 0.2:
+        partes.append("sin lluvia")
+    else:
+        fmt = f"{total:.1f}" if total < 10 else f"{total:.0f}"
+        partes.append(f"lluvia {fmt} mm (máx. {max(lluvias):.1f} mm/h)")
+    return f"• {nombre} ({ini}–{fin} h): " + " · ".join(partes)
+
+
+def armar_texto(series, leads, horas, ciclo, desde, actualizacion):
+    por_hora = {h: series[l] for h, l in zip(horas, leads)}
     hoy_txt = datetime.now(HUSO_ARG).strftime("%d/%m")
     if actualizacion:
-        lineas = [f"🔄 Actualización del pronóstico del SMN ({hoy_txt}, 13 hs) - {nombre}"]
+        titulo = f"🔄 Actualización del pronóstico del SMN ({hoy_txt}, {desde} hs) - {NOMBRE_LUGAR}"
     else:
-        lineas = [f"📅 Pronóstico del SMN para hoy ({hoy_txt}) - {nombre}"]
+        titulo = f"📅 Pronóstico del SMN para hoy ({hoy_txt}) - {NOMBRE_LUGAR}"
+    lineas = [titulo]
 
-    tmin = _primero(hoy, "temp_min", "tmin", "min", "temperature_min")
-    tmax = _primero(hoy, "temp_max", "tmax", "max", "temperature_max")
-    if tmin is not None or tmax is not None:
-        lineas.append(f"🌡️ Mínima {tmin if tmin is not None else '?'} °C / Máxima {tmax if tmax is not None else '?'} °C")
+    temps = [por_hora[h]["T2"] for h in horas if h < 24 and por_hora[h]["T2"] is not None]
+    if temps:
+        lineas.append(f"🌡️ Temperatura: {_num(min(temps))} a {_num(max(temps))} °C")
 
-    for etiqueta, claves in (
-        ("Mañana", ("morning", "manana", "mañana")),
-        ("Tarde", ("afternoon", "tarde")),
-        ("Noche", ("night", "noche")),
-    ):
-        if actualizacion and etiqueta == "Mañana":
-            continue  # a las 13 la mañana ya pasó
-        desc = _descripcion(_primero(hoy, *claves))
-        if desc:
-            lineas.append(f"• {etiqueta}: {desc}")
-
-    if len(lineas) == 1:
+    hay_bloques = False
+    for nombre, ini, fin in BLOQUES:
+        linea = resumir_bloque(nombre, ini, fin, desde, por_hora)
+        if linea:
+            lineas.append(linea)
+            hay_bloques = True
+    if not hay_bloques:
         return None
-    lineas.append("Fuente: Servicio Meteorológico Nacional (smn.gob.ar)")
+
+    lineas.append(
+        f"Fuente: modelo numérico oficial del SMN (ciclo {ciclo:%H} UTC, 4 km). "
+        "Es un pronóstico de modelo, no incluye ráfagas ni probabilidad de tormenta."
+    )
     return "\n".join(lineas)
+
+
+def calcular_pronostico(actualizacion=False):
+    ahora_arg = datetime.now(HUSO_ARG)
+    desde = max(ahora_arg.hour, 6) if actualizacion else 6
+    instantes = instantes_locales(desde)
+    horas = list(range(desde, 25))
+
+    ciclo, leads = elegir_ciclo(instantes)
+    if ciclo is None:
+        raise RuntimeError("No encontre un ciclo del modelo del SMN con todas las horas necesarias.")
+    print(f"Pronostico: usando el ciclo {ciclo:%Y-%m-%d %H} UTC, horas {min(leads)} a {max(leads)}.")
+
+    series, idx = obtener_series(ciclo, leads)
+    print(f"Pronostico: punto de grilla a {idx[4]:.1f} km de {NOMBRE_LUGAR} (lat {idx[2]:.3f}, lon {idx[3]:.3f}).")
+    texto = armar_texto(series, leads, horas, ciclo, desde, actualizacion)
+    if not texto:
+        raise RuntimeError("El modelo no devolvio datos utilizables para armar el pronostico.")
+    return texto
 
 
 def pronostico_diario(actualizacion=False):
     try:
-        token = obtener_token()
-        loc_id, nombre = ubicar(token)
-        data = api_smn(f"/forecast/location/{loc_id}", token)
+        texto = calcular_pronostico(actualizacion)
     except Exception as e:
-        print(f"Pronostico: {e}")
-        sys.exit(1)
-
-    texto = resumir_pronostico(data, nombre, actualizacion)
-    if not texto:
-        print("Pronostico: no pude interpretar la respuesta del SMN. Primeros datos:")
-        print(json.dumps(data, ensure_ascii=False)[:2000])
+        print(f"Pronostico: {type(e).__name__}: {e}")
         sys.exit(1)
 
     try:
@@ -367,153 +487,53 @@ def pronostico_diario(actualizacion=False):
     except Exception:
         vigentes = {}
     if vigentes:
-        texto += f"\n\n⚠️ Hay {len(vigentes)} alerta(s) oficial(es) vigente(s) para la zona. Más info: {URL_ALERTAS_SMN}"
+        texto += (f"\n\n⚠️ Hay {len(vigentes)} alerta(s) oficial(es) vigente(s) para la zona. "
+                  f"Más info: {URL_ALERTAS_SMN}")
 
     enviar_telegram(texto)
     print("Pronostico enviado.")
 
 
-
-# ======================= Condiciones actuales =======================
-
-def _buscar(data, *claves):
-    """Busca una clave en la respuesta y, si no esta, dentro del bloque 'weather'."""
-    v = _primero(data, *claves)
-    if v is None and isinstance(data.get("weather"), dict):
-        v = _primero(data["weather"], *claves)
-    return v
-
-
-def resumir_actuales(data, nombre):
-    """Arma el texto de condiciones actuales. None si no reconoce el formato."""
-    if isinstance(data, list) and data:
-        data = data[0]
-    if not isinstance(data, dict):
-        return None
-
-    temp = _buscar(data, "temperature", "temp", "temp_c")
-    sens = _buscar(data, "feels_like", "st", "thermal_sensation", "sensacion_termica")
-    hum = _buscar(data, "humidity", "hum", "humedad")
-    pres = _buscar(data, "pressure", "pres", "presion")
-    vis = _buscar(data, "visibility", "visibilidad")
-    desc = _buscar(data, "description", "desc")
-
-    viento = data.get("wind") if isinstance(data.get("wind"), dict) else {}
-    vel = _primero(viento, "speed", "velocity", "velocidad") or _buscar(data, "wind_speed")
-    direc = _primero(viento, "direction", "deg", "direccion") or _buscar(data, "wind_direction", "wind_deg")
-    rafaga = _primero(viento, "gust", "gusts", "rafaga") or _buscar(data, "wind_gust")
-
-    lineas = [f"🌤️ Condiciones actuales según el SMN - {nombre}"]
-    if temp is not None:
-        extra = f" (sensación {sens} °C)" if sens is not None else ""
-        lineas.append(f"🌡️ {temp} °C{extra}")
-    if desc:
-        lineas.append(f"☁️ {desc}")
-    if vel is not None:
-        txt = f"💨 Viento {vel} km/h"
-        if direc is not None:
-            txt += f" ({direc})"
-        if rafaga is not None:
-            txt += f", ráfagas {rafaga} km/h"
-        lineas.append(txt)
-    if hum is not None:
-        lineas.append(f"💧 Humedad {hum} %")
-    if pres is not None:
-        lineas.append(f"🔽 Presión {pres} hPa")
-    if vis is not None:
-        lineas.append(f"👁️ Visibilidad {vis}")
-
-    if len(lineas) == 1:
-        return None
-    lineas.append("Fuente: Servicio Meteorológico Nacional (smn.gob.ar)")
-    return "\n".join(lineas)
-
-
-def condiciones_actuales():
-    try:
-        token = obtener_token()
-        loc_id, nombre = ubicar(token)
-        data = api_smn(f"/weather/location/{loc_id}", token)
-    except Exception as e:
-        print(f"Condiciones actuales: {e}")
-        sys.exit(1)
-
-    texto = resumir_actuales(data, nombre)
-    if not texto:
-        print("Condiciones actuales: no pude interpretar la respuesta del SMN. Primeros datos:")
-        print(json.dumps(data, ensure_ascii=False)[:2000])
-        sys.exit(1)
-
-    enviar_telegram(texto)
-    print("Condiciones actuales enviadas.")
-
-
 # ======================= Diagnostico =======================
-
-def esquema(obj, nivel=0, max_nivel=4):
-    """Resumen compacto de una respuesta JSON: nombres de campos y un ejemplo de cada valor."""
-    sangria = "  " * nivel
-    lineas = []
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if isinstance(v, (dict, list)) and nivel < max_nivel:
-                lineas.append(f"{sangria}{k}:")
-                lineas += esquema(v, nivel + 1, max_nivel)
-            else:
-                lineas.append(f"{sangria}{k}: {str(v)[:60]}")
-    elif isinstance(obj, list):
-        lineas.append(f"{sangria}[lista de {len(obj)} elementos] primer elemento:")
-        if obj:
-            lineas += esquema(obj[0], nivel + 1, max_nivel)
-    else:
-        lineas.append(f"{sangria}{str(obj)[:60]}")
-    return lineas
-
 
 def diagnostico():
     """Muestra en el registro que datos entrega el SMN. No publica nada en el canal."""
     print("\n===== DIAGNOSTICO DE DATOS DEL SMN =====")
 
-    print("\n[1] Token de la web del SMN")
-    token = None
+    print("\n[1] Modelo oficial del SMN en AWS (pronostico)")
     try:
-        token = obtener_token()
-        print("OK: token obtenido.")
-    except Exception as e:
-        print(f"FALLO: {e}")
+        instantes = instantes_locales(6)
+        ciclo, leads = elegir_ciclo(instantes)
+        if ciclo is None:
+            print("FALLO: no hay un ciclo del modelo con todas las horas necesarias.")
+        else:
+            print(f"OK: ciclo {ciclo:%Y-%m-%d %H} UTC, horas de pronostico {min(leads)} a {max(leads)}")
+            url = url_wrf(ciclo, leads[0])
+            tam = tamano_remoto(url)
+            print(f"Archivo de ejemplo: {url} ({(tam or 0) / 1e6:.1f} MB)")
+            with tempfile.TemporaryDirectory() as tmp:
+                ruta = os.path.join(tmp, "ejemplo.nc")
+                t0 = time.time()
+                descargar_archivo(url, ruta)
+                print(f"Descarga: {time.time() - t0:.1f} s")
+                ds = abrir_nc(ruta)
+                try:
+                    print("Variables:", ", ".join(ds.variables.keys()))
+                    print("Dimensiones:", {k: len(v) for k, v in ds.dimensions.items()})
+                    idx = punto_mas_cercano(ds)
+                    print(f"Punto de la grilla mas cercano a {NOMBRE_LUGAR}: "
+                          f"lat {idx[2]:.3f}, lon {idx[3]:.3f} ({idx[4]:.1f} km)")
+                    print("Valores en ese punto:", {v: _valor(ds, v, idx[0], idx[1]) for v in VARIABLES})
+                finally:
+                    ds.close()
+            print("\n--- Asi quedaria el mensaje de las 8 ---")
+            print(calcular_pronostico(False))
+    except (Exception, SystemExit) as e:
+        print(f"FALLO: {type(e).__name__}: {e}")
 
-    if token:
-        print("\n[2] Ubicacion de Posadas en el SMN")
-        loc_id = None
-        try:
-            loc_id, nombre = ubicar(token)
-            print(f"OK: id={loc_id}, nombre={nombre}")
-        except (Exception, SystemExit) as e:
-            print(f"FALLO: {e}")
-
-        if loc_id:
-            print("\n[3] Pronostico (campos que entrega el SMN)")
-            try:
-                data = api_smn(f"/forecast/location/{loc_id}", token)
-                print("\n".join(esquema(data)))
-                print("--- texto crudo (primeros 1500 caracteres) ---")
-                print(json.dumps(data, ensure_ascii=False)[:1500])
-                print("--- como quedaria el mensaje de las 8 ---")
-                print(resumir_pronostico(data, nombre) or "No pude armarlo con este formato.")
-            except (Exception, SystemExit) as e:
-                print(f"FALLO: {e}")
-
-            print("\n[4] Condiciones actuales (si el SMN las ofrece)")
-            try:
-                actual = api_smn(f"/weather/location/{loc_id}", token)
-                print("\n".join(esquema(actual)))
-            except (Exception, SystemExit) as e:
-                print(f"No disponible: {e}")
-
-    print("\n[5] Alertas oficiales (CAP)")
+    print("\n[2] Alertas oficiales (CAP)")
     try:
-        vigentes = alertas_smn()
-        for mensaje in vigentes.values():
+        for mensaje in alertas_smn().values():
             print("---")
             print(mensaje)
     except Exception as e:
@@ -524,6 +544,10 @@ def diagnostico():
 # ======================= Principal =======================
 
 def main():
+    if "--diagnostico" in sys.argv:
+        diagnostico()
+        return
+
     if not TOKEN or not CHAT_ID:
         sys.exit("Faltan las variables TELEGRAM_TOKEN y TELEGRAM_CHAT_ID.")
 
@@ -531,12 +555,8 @@ def main():
         enviar_telegram("✅ Prueba: el bot de alertas del clima funciona.")
         print("Mensaje de prueba enviado.")
         diagnostico()
-    elif "--diagnostico" in sys.argv:
-        diagnostico()
     elif "--pronostico" in sys.argv:
         pronostico_diario("--actualizacion" in sys.argv)
-    elif "--actuales" in sys.argv:
-        condiciones_actuales()
     else:
         revisar_alertas()
 
