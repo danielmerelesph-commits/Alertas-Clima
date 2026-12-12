@@ -11,8 +11,9 @@ Uso:
     export TELEGRAM_TOKEN="123456:ABC..."
     export TELEGRAM_CHAT_ID="-1005841011134"
     python alertas_clima.py                                # revisa alertas oficiales
-    python alertas_clima.py --pronostico                   # pronostico del dia (8 AM)
-    python alertas_clima.py --pronostico --actualizacion   # actualizacion (13 hs)
+    python alertas_clima.py --pronostico                   # pronostico del dia (8 AM, en silencio)
+    python alertas_clima.py --pronostico --actualizacion   # version "actualizacion" (opcional)
+    python alertas_clima.py --pronostico --forzar          # lo envia aunque ya se haya enviado hoy
     python alertas_clima.py --test                         # mensaje de prueba + diagnostico
     python alertas_clima.py --diagnostico                  # solo diagnostico (no manda nada)
 
@@ -70,6 +71,13 @@ URL_ALERTAS_SMN = "https://www.smn.gob.ar/alertas"
 BUCKET_WRF = "https://smn-ar-wrf.s3-us-west-2.amazonaws.com"
 VARIABLES = ("T2", "HR2", "magViento10", "dirViento10", "PP")
 BLOQUES = (("Mañana", 6, 12), ("Tarde", 12, 19), ("Noche", 19, 24))  # horas locales
+UMBRAL_VIENTO_FUERTE_KMH = 30      # se marca "viento fuerte" si el modelo prevé viento medio >= a esto
+UMBRAL_LLUVIA_INTENSA_MMH = 10     # se marca "lluvia intensa" si el modelo prevé >= a esto en una hora
+RECORDATORIO_MINUTOS = 120         # se avisa que una alerta empieza cuando faltan hasta ~2 horas
+# Color de cada alerta del SMN segun la severidad del aviso (campo "severity" del CAP)
+COLOR_ALERTA = {"Minor": ("⚪", "leve"), "Moderate": ("🟡", "amarilla"),
+                "Severe": ("🟠", "naranja"), "Extreme": ("🔴", "roja")}
+ORDEN_SEVERIDAD = {"Minor": 1, "Moderate": 2, "Severe": 3, "Extreme": 4}
 # -----------------------------------
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -90,11 +98,13 @@ def descargar(url, cabeceras=None):
         return r.read().decode("utf-8", errors="replace")
 
 
-def enviar_telegram(texto, html=False):
+def enviar_telegram(texto, html=False, silencioso=False):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
     campos = {"chat_id": CHAT_ID, "text": texto[:4000]}
     if html:
-        campos["parse_mode"] = "HTML"      # solo para negritas en el pronostico
+        campos["parse_mode"] = "HTML"      # negritas
+    if silencioso:
+        campos["disable_notification"] = "true"   # llega sin sonido (pronostico de rutina)
     datos = urllib.parse.urlencode(campos).encode()
     with urllib.request.urlopen(url, data=datos, timeout=20) as r:
         r.read()
@@ -278,6 +288,7 @@ def leer_cap(xml_texto):
             "id": ident,
             "evento": _texto(info, "event") or "Alerta",
             "severidad": SEVERIDAD.get(_texto(info, "severity"), _texto(info, "severity")),
+            "sev_raw": _texto(info, "severity"),
             "titulo": _texto(info, "headline"),
             "descripcion": _texto(info, "description"),
             "zonas": zonas,
@@ -353,29 +364,78 @@ def oraciones(texto):
     return re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÑ¡¿0-9])", t)
 
 
+def color_alerta(sev_raw):
+    """(emoji, nombre) del color de la alerta segun la severidad del aviso."""
+    return COLOR_ALERTA.get(sev_raw, ("⚠️", "oficial"))
+
+
+def icono_evento(evento):
+    e = evento.lower()
+    if "tormenta" in e:
+        return "⚡"
+    if "viento" in e or "zonda" in e:
+        return "💨"
+    if "lluvia" in e:
+        return "🌧️"
+    if "calor" in e or "temperatura" in e:
+        return "🥵"
+    if "frío" in e or "frio" in e or "helada" in e:
+        return "🥶"
+    return "🚨"
+
+
+def claves_alerta(a):
+    """Lo mas importante del aviso, tomado del texto oficial: tormentas electricas, viento y lluvia."""
+    texto = f"{a['evento']} {a['descripcion']}".lower()
+    lineas = []
+    if "tormenta" in texto:
+        extras = []
+        if "eléctric" in texto or "electric" in texto:
+            extras.append("actividad eléctrica")
+        if "granizo" in texto:
+            extras.append("granizo")
+        lineas.append("⚡ Tormentas" + (" con " + " y ".join(extras) if extras else ""))
+    m = re.search(r"ráfagas?([^.]{0,50}?)(\d{2,3})\s*km/h", texto)
+    if m:
+        modo = "más de" if re.search(r"superar|más de|mayor", m.group(1)) else "de hasta"
+        lineas.append(f"💨 Ráfagas {modo} {m.group(2)} km/h")
+    elif "viento" in a["evento"].lower():
+        lineas.append("💨 Viento fuerte")
+    m = re.search(r"entre\s+(\d{1,3})\s+y\s+(\d{1,3})\s*(?:mm|milímetros)", texto)
+    if m:
+        lineas.append(f"🌧️ Lluvia acumulada: {m.group(1)} a {m.group(2)} mm")
+    return lineas
+
+
+def texto_faltan(minutos):
+    minutos = max(int(round(minutos)), 1)
+    if minutos < 60:
+        return f"{minutos} min"
+    h, m = divmod(minutos, 60)
+    return f"{h} h" + (f" {m} min" if m else "")
+
+
 def mensaje_alerta(a, periodos, zonas):
-    """Texto (HTML) de una alerta. 'periodos' = tramos horarios ya consolidados."""
-    encabezado = [f"🚨 <b>ALERTA OFICIAL SMN: {escape(a['evento'])}</b> (severidad {escape(a['severidad'])})"]
+    """Texto (HTML) de una alerta: color, zonas, cuando, por que y recomendaciones."""
+    emoji, color = color_alerta(a["sev_raw"])
+    encabezado = [f"{icono_evento(a['evento'])}{emoji} <b>ALERTA {color.upper()} DEL SMN: {escape(a['evento'].upper())}</b>"]
     if a["titulo"] and a["titulo"].strip().lower() != a["evento"].strip().lower():
         encabezado.append(escape(a["titulo"]))
-    detalle = []
-    if a["certeza"]:
-        detalle.append(f"Certeza: {a['certeza']}")
-    if a["urgencia"]:
-        detalle.append(f"Urgencia: {a['urgencia']}")
-    if detalle:
-        encabezado.append(" · ".join(detalle))
     if zonas:
-        encabezado.append(f"📍 <b>Zonas afectadas:</b> {escape(texto_zonas(zonas))}")
+        encabezado.append(f"📍 <b>Zonas afectadas:</b> {emoji} {escape(texto_zonas(zonas))}")
     if len(periodos) == 1:
         encabezado.append(f"🕐 <b>Cuándo:</b> {periodos[0]}")
     elif periodos:
         encabezado.append("🕐 <b>Cuándo:</b>")
         encabezado += [f"• {p}" for p in periodos]
-
     secciones = ["\n".join(encabezado)]
+
+    por_que = [escape(c) for c in claves_alerta(a)]
     if a["descripcion"]:
-        secciones.append("⚠️ <b>Qué informa el SMN:</b>\n" + "\n".join(escape(o) for o in oraciones(a["descripcion"][:700])))
+        por_que.append("<i>" + escape(" ".join(a["descripcion"].split())[:700]) + "</i>")
+    if por_que:
+        secciones.append("⚠️ <b>Por qué:</b>\n" + "\n".join(por_que))
+
     if a["instruccion"]:
         pasos = separar_numeradas(a["instruccion"][:1200])
         if pasos:
@@ -384,23 +444,32 @@ def mensaje_alerta(a, periodos, zonas):
         else:
             lineas = [escape(o) for o in oraciones(a["instruccion"][:1200])]
         secciones.append("✅ <b>Recomendaciones del SMN:</b>\n" + "\n".join(lineas))
+
+    pie = []
+    if a["certeza"]:
+        pie.append(f"Certeza: {a['certeza']}")
+    if a["urgencia"]:
+        pie.append(f"Urgencia: {a['urgencia']}")
     enlace = a["web"] if a["web"].startswith("http") else URL_ALERTAS_SMN
-    secciones.append(f"Más info: {escape(enlace)}")
+    secciones.append((" · ".join(pie) + "\n" if pie else "") + f"Más info: {escape(enlace)}")
     return "\n\n".join(secciones)
 
 
-def alertas_smn():
-    """Alertas oficiales vigentes para Misiones: lista de {'ids': [...], 'mensaje': texto}.
+ESTADO_FEEDS = {"leidos": 0, "fallidos": 0}   # cuantos listados del SMN se pudieron leer en la ultima consulta
 
-    Si el SMN publica el mismo aviso en varios tramos horarios, se junta en un solo mensaje.
-    """
+
+def alertas_smn():
+    """Alertas oficiales vigentes que alcanzan a Misiones (una por aviso, con sus tramos horarios juntos)."""
+    ESTADO_FEEDS["leidos"] = ESTADO_FEEDS["fallidos"] = 0
     enlaces, directos = [], []
     for feed in FEEDS_SMN:
         try:
             texto = descargar(feed)
         except Exception as e:
+            ESTADO_FEEDS["fallidos"] += 1
             print(f"SMN alertas: no pude leer {feed} ({e})")
             continue
+        ESTADO_FEEDS["leidos"] += 1
         muestra = " ".join(texto[:300].split())
         print(f"SMN alertas: {feed} -> {len(texto)} caracteres. Muestra: {muestra}")
         if "<alert" in texto[:2000] and "urn:oasis:names:tc:emergency:cap" in texto[:3000]:
@@ -441,12 +510,20 @@ def alertas_smn():
             g["zonas"][n] = max(g["zonas"].get(n, 0), f)
 
     resultado = []
-    for g in grupos.values():
+    for clave, g in grupos.items():
         periodos = consolidar_vigencias(g["vigencias"])
+        datos = g["datos"]
         resultado.append({
             "ids": g["ids"],
+            "grupo": hashlib.sha1(repr(clave).encode("utf-8")).hexdigest()[:12],
             "orden": periodos[0][0].isoformat() if periodos else "",
-            "mensaje": mensaje_alerta(g["datos"], [texto_periodo(i, f) for i, f in periodos], g["zonas"]),
+            "evento": datos["evento"],
+            "sev": datos["sev_raw"],
+            "sev_es": datos["severidad"],
+            "periodos": periodos,
+            "zonas": g["zonas"],
+            "datos": datos,
+            "mensaje": mensaje_alerta(datos, [texto_periodo(i, f) for i, f in periodos], g["zonas"]),
         })
     resultado.sort(key=lambda r: r["orden"])
 
@@ -454,41 +531,96 @@ def alertas_smn():
     return resultado
 
 
-def revisar_alertas():
+def consultar_alertas():
+    """Alertas vigentes + si se pudieron leer los listados del SMN (para no decir 'sin alertas' si no se pudo mirar)."""
     try:
         grupos = alertas_smn()
+        leido = ESTADO_FEEDS["leidos"] > 0
     except Exception as e:
         print(f"SMN alertas: error inesperado ({e})")
-        grupos = []
+        grupos, leido = [], False
+    return {"leido": leido, "grupos": grupos, "hora": datetime.now(HUSO_ARG).strftime("%H:%M")}
 
-    ahora = time.time()
+
+def mensaje_recordatorio(g, ini, fin, minutos):
+    a = g["datos"]
+    emoji, color = color_alerta(a["sev_raw"])
+    lineas = [f"⏰ <b>Empieza en {texto_faltan(minutos)}:</b> {icono_evento(a['evento'])}{emoji} alerta {color} por {escape(a['evento'].lower())}"]
+    if g["zonas"]:
+        lineas.append(f"📍 <b>Zonas afectadas:</b> {emoji} {escape(texto_zonas(g['zonas']))}")
+    lineas.append(f"🕐 {texto_periodo(ini, fin)}")
+    lineas += [escape(c) for c in claves_alerta(a)]
+    lineas.append("Recomendaciones: están en el aviso completo publicado antes en este canal.")
+    return "\n".join(lineas)
+
+
+def mensaje_fin(rec, fin):
+    return (f"✅ <b>Terminó la alerta del SMN por {escape(rec['evento'].lower())}</b>\n"
+            f"Según la vigencia informada, finalizó el {DIAS_CORTOS[fin.weekday()]} {fin:%d/%m} a las {fin:%H:%M}.\n"
+            "Si el SMN emite avisos nuevos, llegarán por este canal.")
+
+
+def revisar_alertas():
+    info = consultar_alertas()
+    grupos = info["grupos"]
+    ahora = datetime.now(UTC)
+    ts = time.time()
     estado = cargar_estado()
-    estado = {k: v for k, v in estado.items() if ahora - v < 7 * 86400}
+    seguimiento = estado.pop("_alertas", {})      # recordatorios y fines de cada alerta
+    estado = {k: v for k, v in estado.items()
+              if k.startswith("_") or (isinstance(v, (int, float)) and ts - v < 7 * 86400)}
 
-    nuevas = []
+    nuevas, con_sonido, silenciosos = [], [], []
     for g in grupos:
         # Una alerta se publica una sola vez. Se vuelve a publicar solo si cambia lo que se lee
         # (por ejemplo, el SMN suma un tramo horario nuevo); si solo repite datos, no se avisa de nuevo.
         huella = "smnmsg:" + hashlib.sha1(g["mensaje"].encode("utf-8")).hexdigest()[:16]
         conocidos = [i for i in g["ids"] if "smn:" + i in estado]
-        if huella not in estado:
-            if len(conocidos) == len(g["ids"]):
-                pass                                  # ya se habia publicado antes de este formato: no se repite
-            else:
-                texto = g["mensaje"]
-                if conocidos:
-                    texto = ("🔄 <b>Aviso actualizado:</b> el SMN agregó tramos horarios a una alerta ya publicada.\n\n"
-                             + texto)
-                nuevas.append(texto)
-        estado[huella] = ahora
+        recien_publicada = False
+        if huella not in estado and len(conocidos) != len(g["ids"]):
+            texto = g["mensaje"]
+            if conocidos:
+                texto = ("🔄 <b>Aviso actualizado:</b> el SMN agregó tramos horarios a una alerta ya publicada.\n\n"
+                         + texto)
+            nuevas.append(texto)
+            recien_publicada = True
+        estado[huella] = ts
         for i in g["ids"]:
-            estado["smn:" + i] = ahora
+            estado["smn:" + i] = ts
 
-    if nuevas:
-        enviar_telegram("⚠️ <b>ALERTA SMN - Misiones</b>\n\n" + "\n\n".join(nuevas), html=True)
-        print(f"Enviadas {len(nuevas)} alertas.")
-    else:
-        print("Sin alertas nuevas.")
+        # Seguimiento: recordatorio antes de cada tramo y registro del fin
+        rec = seguimiento.setdefault(g["grupo"], {"recordados": [], "fin_avisado": False})
+        rec["evento"] = g["evento"]
+        rec["fin"] = max((f for _, f in g["periodos"]), default=None).isoformat() if g["periodos"] else ""
+        rec["fin_avisado"] = False
+        for ini, fin in g["periodos"]:
+            minutos = (ini - ahora).total_seconds() / 60
+            if 0 < minutos <= RECORDATORIO_MINUTOS and ini.isoformat() not in rec["recordados"]:
+                rec["recordados"].append(ini.isoformat())
+                if not recien_publicada:          # si recien se publico, el aviso completo ya lo dice
+                    con_sonido.append(mensaje_recordatorio(g, ini, fin, minutos))
+
+    # Alertas que ya terminaron segun su vigencia (solo si pude leer los listados del SMN)
+    vigentes = {g["grupo"] for g in grupos}
+    for clave, rec in list(seguimiento.items()):
+        fin = _a_local(rec.get("fin", ""))
+        if clave in vigentes or fin is None:
+            continue
+        if fin < ahora:
+            if info["leido"] and not rec.get("fin_avisado"):
+                silenciosos.append(mensaje_fin(rec, fin))
+                rec["fin_avisado"] = True
+            if ahora - fin > timedelta(days=2):
+                del seguimiento[clave]
+
+    for texto in nuevas + con_sonido:             # alertas y recordatorios: suenan
+        enviar_telegram(texto, html=True)
+    for texto in silenciosos:                      # fin de alerta: llega en silencio
+        enviar_telegram(texto, html=True, silencioso=True)
+    enviados = len(nuevas) + len(con_sonido) + len(silenciosos)
+    print(f"Enviados {enviados} mensajes ({len(nuevas)} alertas, {len(con_sonido)} recordatorios, {len(silenciosos)} fines)." if enviados else "Sin novedades en las alertas.")
+
+    estado["_alertas"] = seguimiento
     guardar_estado(estado)
 
 
@@ -690,51 +822,112 @@ def _mm(x):
     return f"{x:.1f}" if x < 10 else f"{x:.0f}"
 
 
-def texto_punto(nombre, info):
-    """Bloque de un punto: titulo con la temperatura del dia y una linea por tramo."""
-    titulo = f"<b>📍 {escape(nombre)}</b>"
+def linea_semaforo(alertas):
+    """Primera linea del pronostico: estado de las alertas oficiales del SMN, con color."""
+    if alertas is None:
+        return None
+    if not alertas["leido"]:
+        return "⚪ <b>No pude consultar las alertas del SMN.</b> Revisá smn.gob.ar/alertas"
+    grupos = alertas["grupos"]
+    if not grupos:
+        return f"🟢 <b>Sin alertas vigentes del SMN</b> en Misiones (revisado {alertas['hora']})"
+    ahora = datetime.now(HUSO_ARG)
+    activas = [g for g in grupos if any(i <= ahora <= f for i, f in g["periodos"])]
+    base = activas or grupos
+    peor = max(base, key=lambda g: ORDEN_SEVERIDAD.get(g["sev"], 0))
+    emoji, color = color_alerta(peor["sev"])
+    eventos = ", ".join(dict.fromkeys(g["evento"] for g in base))
+    if activas:
+        return f"{emoji} <b>Alerta {color} activa del SMN:</b> {escape(eventos)}. Ver el aviso completo."
+    inicios = [i for g in base for i, _ in g["periodos"] if i > ahora]
+    cuando = f" desde {DIAS_CORTOS[min(inicios).weekday()]} {min(inicios):%d/%m %H:%M}" if inicios else ""
+    return f"{emoji} <b>Alerta {color} próxima del SMN:</b> {escape(eventos)}{cuando}. Ver el aviso completo."
+
+
+def alertas_de_hoy_por_zona(alertas):
+    """{zona: aviso mas severo que la toca hoy}."""
+    if not alertas or not alertas["leido"]:
+        return {}
+    ahora = datetime.now(HUSO_ARG)
+    fin_dia = ahora.replace(hour=23, minute=59, second=59, microsecond=0)
+    resultado = {}
+    for g in alertas["grupos"]:
+        if not any(i <= fin_dia and f >= ahora for i, f in g["periodos"]):
+            continue
+        for zona in g["zonas"]:
+            previo = resultado.get(zona)
+            if previo is None or ORDEN_SEVERIDAD.get(g["sev"], 0) > ORDEN_SEVERIDAD.get(previo["sev"], 0):
+                resultado[zona] = g
+    return resultado
+
+
+def texto_punto(nombre, info, marca="⚪", alerta_hoy=""):
+    """Dos lineas por punto: color de la zona, nombre y temperatura; y el viento y la lluvia mas importantes."""
+    titulo = f"{marca} <b>{escape(nombre)}</b>"
     if info["tmin"] is not None:
         titulo += f" · {_rango(info['tmin'], info['tmax']).replace('–', ' a ')} °C"
-    lineas = [titulo]
-    for t in info["tramos"]:
-        partes = []
-        if t["tmin"] is not None:
-            partes.append(f"{_rango(t['tmin'], t['tmax'])}°")
-        if t["vmax"] is not None:
-            viento = f"💨 {_rango(t['vmin'], t['vmax'])} km/h"
-            if t["dir"] is not None:
-                viento += f" del {cardinal(t['dir'])}"
-            partes.append(viento)
-        if t["lluvia"] >= 0.2:
-            lluvia = f"🌧️ {_mm(t['lluvia'])} mm"
-            if t["lluvia_max"] >= 5:
-                lluvia += f" (máx. {t['lluvia_max']:.0f} mm/h)"
-            partes.append(lluvia)
-        lineas.append(f"{t['nombre']}: " + " · ".join(partes))
-    return "\n".join(lineas)
+    if alerta_hoy:
+        titulo += f" · {escape(alerta_hoy)}"
+
+    partes = []
+    vientos = [(t["vmax"], t["dir"], t["nombre"]) for t in info["tramos"] if t["vmax"] is not None]
+    if vientos:
+        v, d, tramo = max(vientos, key=lambda x: x[0])
+        txt = f"💨 hasta {_num(v)} km/h" + (f" del {cardinal(d)}" if d is not None else "") + f" ({tramo.lower()})"
+        partes.append(f"<b>{txt}</b>" if v >= UMBRAL_VIENTO_FUERTE_KMH else txt)
+
+    total = sum(t["lluvia"] for t in info["tramos"])
+    if total >= 0.2:
+        pico = max(info["tramos"], key=lambda t: t["lluvia"])
+        txt = f"🌧️ {_mm(total)} mm ({pico['nombre'].lower()})"
+        mx = max(t["lluvia_max"] for t in info["tramos"])
+        if mx >= UMBRAL_LLUVIA_INTENSA_MMH:
+            txt = f"<b>{txt}, hasta {mx:.0f} mm/h</b>"
+        partes.append(txt)
+    else:
+        partes.append("sin lluvia")
+    return titulo + "\n" + " · ".join(partes)
 
 
 def texto_resumen(infos):
-    """Resumen de toda la provincia para leer de un vistazo (lluvia, viento y temperaturas)."""
-    lineas = ["<b>Resumen</b>"]
+    """Resumen de toda la provincia, en orden de prioridad: viento fuerte, lluvia y temperaturas."""
+    lineas = ["<b>Resumen del día</b>"]
 
-    con_lluvia = []
+    fuertes = []
+    for nombre, info in infos.items():
+        cand = [(t["vmax"], t["dir"], t["nombre"]) for t in info["tramos"] if t["vmax"] is not None]
+        if cand:
+            v, d, tramo = max(cand, key=lambda x: x[0])
+            if v >= UMBRAL_VIENTO_FUERTE_KMH:
+                fuertes.append(f"{escape(nombre)} {_num(v)} km/h" + (f" del {cardinal(d)}" if d is not None else "")
+                               + f" ({tramo.lower()})")
+    if fuertes:
+        lineas.append("💨 <b>Viento fuerte previsto:</b> " + ", ".join(fuertes))
+    else:
+        todos = [t["vmax"] for info in infos.values() for t in info["tramos"] if t["vmax"] is not None]
+        if todos:
+            lineas.append(f"💨 Sin viento fuerte previsto (máx. {_num(max(todos))} km/h)")
+
+    intensa = []
+    for nombre, info in infos.items():
+        pico = max(info["tramos"], key=lambda t: t["lluvia_max"])
+        if pico["lluvia_max"] >= UMBRAL_LLUVIA_INTENSA_MMH:
+            intensa.append(f"{escape(nombre)} hasta {pico['lluvia_max']:.0f} mm/h ({pico['nombre'].lower()})")
+    if intensa:
+        lineas.append("🌧️ <b>Lluvia intensa prevista:</b> " + ", ".join(intensa))
+
+    con_lluvia, hay_lluvia = [], False
     for nombre, info in infos.items():
         total = sum(t["lluvia"] for t in info["tramos"])
         if total >= 0.2:
+            hay_lluvia = True
             pico = max(info["tramos"], key=lambda t: t["lluvia"])
-            con_lluvia.append(f"{escape(nombre)} {_mm(total)} mm ({pico['nombre'].lower()})")
+            if pico["lluvia_max"] < UMBRAL_LLUVIA_INTENSA_MMH:       # los de lluvia intensa ya estan arriba
+                con_lluvia.append(f"{escape(nombre)} {_mm(total)} mm ({pico['nombre'].lower()})")
     if con_lluvia:
         lineas.append("🌧️ Lluvia: " + ", ".join(con_lluvia))
-    else:
+    elif not hay_lluvia:
         lineas.append("🌧️ Sin lluvia prevista en ningún punto")
-
-    vientos = [(t["vmax"], t["dir"], nombre, t["nombre"])
-               for nombre, info in infos.items() for t in info["tramos"] if t["vmax"] is not None]
-    if vientos:
-        v, d, nombre, tramo = max(vientos, key=lambda x: x[0])
-        dirtxt = f" del {cardinal(d)}" if d is not None else ""
-        lineas.append(f"💨 Viento más fuerte: {_num(v)} km/h{dirtxt} ({escape(nombre)}, {tramo.lower()})")
 
     con_temp = [(info["tmax"], info["tmin"], nombre) for nombre, info in infos.items()
                 if info["tmax"] is not None]
@@ -745,13 +938,14 @@ def texto_resumen(infos):
     return "\n".join(lineas)
 
 
-def armar_mensajes(series, leads, horas, ciclo, desde, actualizacion):
+def armar_mensajes(series, leads, horas, ciclo, desde, actualizacion, alertas=None):
     """Lista de mensajes (normalmente uno; se divide si supera el limite de Telegram)."""
-    hoy_txt = datetime.now(HUSO_ARG).strftime("%d/%m")
+    ahora = datetime.now(HUSO_ARG)
+    dia_txt = f"{DIAS_CORTOS[ahora.weekday()]} {ahora:%d/%m}"
     if actualizacion:
-        titulo = f"🔄 <b>Actualización del pronóstico del SMN</b> ({hoy_txt}, {desde} hs) - {NOMBRE_LUGAR}"
+        titulo = f"🔄 <b>Actualización del pronóstico del SMN</b> ({dia_txt}, {desde} hs) - {NOMBRE_LUGAR}"
     else:
-        titulo = f"📅 <b>Pronóstico del SMN para hoy</b> ({hoy_txt}) - {NOMBRE_LUGAR}"
+        titulo = f"📅 <b>Pronóstico del SMN</b> ({dia_txt}) - {NOMBRE_LUGAR}"
     tramos = [f"{n} {max(ini, desde)}–{fin} h" for n, ini, fin in BLOQUES if fin > desde]
     encabezado = titulo + "\n" + " · ".join(tramos)
 
@@ -764,14 +958,28 @@ def armar_mensajes(series, leads, horas, ciclo, desde, actualizacion):
     if not infos:
         return None
 
-    pie = (f"Fuente: modelo numérico oficial del SMN (ciclo {ciclo:%H} UTC, 4 km). "
-           "La lluvia solo aparece donde el modelo la prevé. Es un pronóstico de modelo: "
-           "no incluye ráfagas ni probabilidad de tormenta.")
+    hoy_por_zona = alertas_de_hoy_por_zona(alertas)
+    sin_datos_alertas = alertas is None or not alertas["leido"]
 
-    mensajes, actual = [], encabezado + "\n\n" + texto_resumen(infos)
+    pie = (f"Fuente: modelo numérico oficial del SMN (ciclo {ciclo:%H} UTC, 4 km) y alertas oficiales del SMN. "
+           "Colores: 🟢 sin alerta · 🟡 amarilla · 🟠 naranja · 🔴 roja. "
+           "El modelo no informa tormentas eléctricas ni ráfagas: eso lo avisa el SMN en sus alertas.")
+
+    arranque = [encabezado]
+    semaforo = linea_semaforo(alertas)
+    if semaforo:
+        arranque.append(semaforo)
+    arranque.append(texto_resumen(infos))
+    mensajes, actual = [], "\n\n".join(arranque)
     cabecera_cont = titulo + " (continuación)"
     for nombre, info in infos.items():
-        b = texto_punto(nombre, info)
+        g = hoy_por_zona.get(nombre)
+        if g:
+            emoji, color = color_alerta(g["sev"])
+            marca, alerta_hoy = emoji, f"alerta {color}: {g['evento'].lower()}"
+        else:
+            marca, alerta_hoy = ("⚪" if sin_datos_alertas else "🟢"), ""
+        b = texto_punto(nombre, info, marca, alerta_hoy)
         if len(actual) + len(b) + 2 > MAX_CARACTERES_MENSAJE:
             mensajes.append(actual)
             actual = cabecera_cont
@@ -780,7 +988,7 @@ def armar_mensajes(series, leads, horas, ciclo, desde, actualizacion):
     return mensajes
 
 
-def calcular_pronostico(actualizacion=False):
+def calcular_pronostico(actualizacion=False, alertas=None):
     """Devuelve la lista de mensajes del pronostico para todos los puntos."""
     ahora_arg = datetime.now(HUSO_ARG)
     desde = max(ahora_arg.hour, 6) if actualizacion else 6
@@ -795,32 +1003,36 @@ def calcular_pronostico(actualizacion=False):
     series, idx = obtener_series(ciclo, leads)
     for (nombre, _, _), (_, _, glat, glon, dist) in zip(PUNTOS, idx):
         print(f"Pronostico: {nombre}: celda del modelo a {dist:.1f} km (lat {glat:.3f}, lon {glon:.3f}).")
-    mensajes = armar_mensajes(series, leads, horas, ciclo, desde, actualizacion)
+    mensajes = armar_mensajes(series, leads, horas, ciclo, desde, actualizacion, alertas)
     if not mensajes:
         raise RuntimeError("El modelo no devolvio datos utilizables para armar el pronostico.")
     return mensajes
 
 
-def pronostico_diario(actualizacion=False):
+def pronostico_diario(actualizacion=False, forzar=False):
+    hoy = datetime.now(HUSO_ARG).strftime("%Y-%m-%d")
+    marca = "_pronostico_actualizacion" if actualizacion else "_pronostico"
+    estado = cargar_estado()
+    if not forzar and estado.get(marca) == hoy:
+        print("Pronostico: ya se envio hoy, no se repite.")
+        return
+
+    alertas = consultar_alertas()
     try:
-        mensajes = calcular_pronostico(actualizacion)
+        mensajes = calcular_pronostico(actualizacion, alertas)
     except Exception as e:
         print(f"Pronostico: {type(e).__name__}: {e}")
         sys.exit(1)
 
-    try:
-        vigentes = alertas_smn()
-    except Exception:
-        vigentes = {}
-    if vigentes:
-        mensajes[-1] += (f"\n\n⚠️ Hay {len(vigentes)} alerta(s) oficial(es) vigente(s) para Misiones. "
-                         f"Más info: {URL_ALERTAS_SMN}")
-
     for k, mensaje in enumerate(mensajes):
         if k:
             time.sleep(1)
-        enviar_telegram(mensaje, html=True)
+        enviar_telegram(mensaje, html=True, silencioso=True)    # el pronostico de rutina llega sin sonido
     print(f"Pronostico enviado ({len(mensajes)} mensaje/s).")
+
+    estado = cargar_estado()          # se vuelve a leer por si cambio mientras se armaba el mensaje
+    estado[marca] = hoy
+    guardar_estado(estado)
 
 
 # ======================= Diagnostico =======================
@@ -828,6 +1040,7 @@ def pronostico_diario(actualizacion=False):
 def diagnostico():
     """Muestra en el registro que datos entrega el SMN. No publica nada en el canal."""
     print("\n===== DIAGNOSTICO DE DATOS DEL SMN =====")
+    alertas = consultar_alertas()
 
     print("\n[1] Modelo oficial del SMN en AWS (pronostico)")
     try:
@@ -856,7 +1069,7 @@ def diagnostico():
                 finally:
                     ds.close()
             print("\n--- Asi quedaria el pronostico de las 8 ---")
-            for m in calcular_pronostico(False):
+            for m in calcular_pronostico(False, alertas):
                 print(m)
                 print("--- (fin del mensaje) ---")
     except (Exception, SystemExit) as e:
@@ -864,9 +1077,10 @@ def diagnostico():
 
     print("\n[2] Alertas oficiales (CAP)")
     try:
-        for g in alertas_smn():
+        for g in alertas["grupos"]:
             print("---")
             print(g["mensaje"])
+        print(f"Listados del SMN leidos: {ESTADO_FEEDS['leidos']} (con error: {ESTADO_FEEDS['fallidos']})")
         print("Campos que el SMN incluye en sus alertas:", ", ".join(sorted(ETIQUETAS_CAP_VISTAS)) or "(ninguna alerta vigente para ver)")
         if PARAMETROS_CAP_VISTOS:
             print("Parametros extra de las alertas:", PARAMETROS_CAP_VISTOS)
@@ -895,7 +1109,7 @@ def main():
         print("Mensaje de prueba enviado.")
         diagnostico()
     elif "--pronostico" in sys.argv:
-        pronostico_diario("--actualizacion" in sys.argv)
+        pronostico_diario("--actualizacion" in sys.argv, "--forzar" in sys.argv)
     else:
         revisar_alertas()
 
