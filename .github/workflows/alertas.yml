@@ -2,20 +2,27 @@ name: Alertas de clima
 
 on:
   schedule:
-    - cron: "*/30 * * * *"   # alertas oficiales del SMN: se revisan cada 30 minutos
-    - cron: "0 11 * * *"     # pronóstico de las 8:00 (11:00 UTC = 8:00 en Argentina)
-    - cron: "0 16 * * *"     # actualización de las 13:00 (16:00 UTC = 13:00 en Argentina)
+    - cron: "*/30 * * * *"   # respaldo: las alertas también se revisan desde un disparador externo
+    - cron: "0 11 * * *"     # respaldo del pronóstico de las 8:00 (11:00 UTC). Si ya se envió hoy, no se repite
   workflow_dispatch:
     inputs:
       accion:
-        description: "Qué ejecutar a mano"
+        description: "Qué ejecutar"
         type: choice
         options:
           - alertas
           - pronostico
-          - actualizacion
           - prueba
         default: alertas
+      forzar:
+        description: "Enviar el pronóstico aunque ya se haya enviado hoy"
+        type: boolean
+        default: true
+
+# Una ejecución por vez: así el registro de avisos no se pisa entre ejecuciones
+concurrency:
+  group: alertas-clima
+  cancel-in-progress: false
 
 jobs:
   revisar:
@@ -27,7 +34,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Recupera el registro de alertas ya avisadas para no repetirlas
+      # Recupera el registro de alertas ya avisadas, recordatorios, fines de alerta y pronóstico del día
       - name: Restaurar estado
         uses: actions/cache/restore@v4
         with:
@@ -41,12 +48,15 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           PROGRAMACION: ${{ github.event.schedule }}
           ACCION: ${{ inputs.accion }}
+          FORZAR: ${{ inputs.forzar }}
         run: |
+          EXTRA=""
+          if [ "$FORZAR" = "true" ]; then EXTRA="--forzar"; fi
           if [ "$PROGRAMACION" = "0 11 * * *" ] || [ "$ACCION" = "pronostico" ]; then
-            python alertas_clima.py --pronostico
-          elif [ "$PROGRAMACION" = "0 16 * * *" ] || [ "$ACCION" = "actualizacion" ]; then
-            python alertas_clima.py --pronostico --actualizacion
+            pip install -q netCDF4 numpy
+            python alertas_clima.py --pronostico $EXTRA
           elif [ "$ACCION" = "prueba" ]; then
+            pip install -q netCDF4 numpy
             python alertas_clima.py --test
           else
             python alertas_clima.py
