@@ -19,6 +19,7 @@ Uso:
 El pronostico necesita:  pip install netCDF4 numpy
 """
 
+import hashlib
 import json
 import os
 import re
@@ -212,12 +213,13 @@ def zonas_en_poligono(puntos):
 
 
 def texto_zonas(zonas):
+    """Lista de zonas alcanzadas (cada zona es el area que rodea a un punto del pronostico)."""
     if not zonas:
         return ""
     if all(zonas.get(n, 0) >= 0.5 for n, _, _ in PUNTOS):
-        return "📍 Zonas afectadas: toda Misiones"
+        return "toda Misiones"
     partes = [n if zonas[n] >= 0.5 else f"{n} (parcial)" for n, _, _ in PUNTOS if n in zonas]
-    return "📍 Zonas afectadas: " + ", ".join(partes)
+    return ", ".join(partes)
 
 
 URGENCIA = {"Immediate": "inmediata", "Expected": "esperada", "Future": "futura", "Past": "pasada"}
@@ -284,38 +286,107 @@ def leer_cap(xml_texto):
             "instruccion": _texto(info, "instruction"),   # recomendaciones, si el SMN las incluye
             "web": _texto(info, "web"),
             "desde_iso": _texto(info, "onset"),
-            "desde": _fecha_corta(_texto(info, "onset")),
-            "hasta": _fecha_corta(expira.isoformat()) if expira else "",
+            "hasta_iso": expira.isoformat() if expira else "",
         })
     return resultado
 
 
-def mensaje_alerta(a, vigencias, zonas):
-    """Texto de una alerta. 'vigencias' = lista de (desde, hasta) cuando el SMN la publico en varios tramos."""
-    partes = [f"🚨 ALERTA OFICIAL SMN: {a['evento']} (severidad {a['severidad']})"]
+DIAS_CORTOS = ("Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom")
+
+
+def _a_local(iso):
+    f = _fecha(iso) if iso else None
+    if f and f.tzinfo:
+        f = f.astimezone(HUSO_ARG)
+    return f
+
+
+def consolidar_vigencias(intervalos):
+    """Junta tramos que se superponen o son seguidos. Recibe [(desde_iso, hasta_iso)]; devuelve [(inicio, fin)]."""
+    tramos = []
+    for desde, hasta in intervalos:
+        ini, fin = _a_local(desde), _a_local(hasta)
+        if ini or fin:
+            tramos.append((ini or fin, fin or ini))
+    tramos.sort(key=lambda t: t[0])
+    unidos = []
+    for ini, fin in tramos:
+        if unidos and ini <= unidos[-1][1] + timedelta(minutes=2):
+            unidos[-1] = (unidos[-1][0], max(unidos[-1][1], fin))
+        else:
+            unidos.append((ini, fin))
+    return unidos
+
+
+def texto_periodo(ini, fin):
+    """'Dom 13/12 21:00 → Lun 14/12 20:59' (si es el mismo dia, 'Dom 13/12 09:00 → 14:59')."""
+    primero = f"{DIAS_CORTOS[ini.weekday()]} {ini:%d/%m} {ini:%H:%M}"
+    if ini.date() == fin.date():
+        return f"{primero} → {fin:%H:%M}"
+    return f"{primero} → {DIAS_CORTOS[fin.weekday()]} {fin:%d/%m} {fin:%H:%M}"
+
+
+def separar_numeradas(texto):
+    """Parte '1- ... 2- ... 3- ...' en una lista de pasos. None si el texto no es una enumeracion."""
+    t = " ".join(texto.split())
+    marcas, esperado = [], 1
+    for m in re.finditer(r"(?<![\w/.,])(\d{1,2})\s*[-–.)]\s+(?=\S)", t):
+        if int(m.group(1)) == esperado:
+            marcas.append(m)
+            esperado += 1
+    if len(marcas) < 2:
+        return None
+    pasos = []
+    previo = t[:marcas[0].start()].strip()
+    for k, m in enumerate(marcas):
+        fin = marcas[k + 1].start() if k + 1 < len(marcas) else len(t)
+        paso = t[m.end():fin].strip()
+        if paso and paso[-1] not in ".!?;:":
+            paso += "."
+        pasos.append(paso)
+    return previo, pasos
+
+
+def oraciones(texto):
+    """Texto de corrido, una oracion por renglon (el SMN corta las lineas a mitad de frase)."""
+    t = " ".join(texto.split())
+    return re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÑ¡¿0-9])", t)
+
+
+def mensaje_alerta(a, periodos, zonas):
+    """Texto (HTML) de una alerta. 'periodos' = tramos horarios ya consolidados."""
+    encabezado = [f"🚨 <b>ALERTA OFICIAL SMN: {escape(a['evento'])}</b> (severidad {escape(a['severidad'])})"]
     if a["titulo"] and a["titulo"].strip().lower() != a["evento"].strip().lower():
-        partes.append(a["titulo"])
-    if zonas:
-        partes.append(texto_zonas(zonas))
-    if len(vigencias) == 1:
-        partes.append(f"Vigencia: {vigencias[0][0] or '?'} a {vigencias[0][1] or '?'}")
-    else:
-        partes.append("Vigencia:")
-        partes += [f"• {d or '?'} a {h or '?'}" for d, h in vigencias]
+        encabezado.append(escape(a["titulo"]))
     detalle = []
-    if a["urgencia"]:
-        detalle.append(f"Urgencia: {a['urgencia']}")
     if a["certeza"]:
         detalle.append(f"Certeza: {a['certeza']}")
+    if a["urgencia"]:
+        detalle.append(f"Urgencia: {a['urgencia']}")
     if detalle:
-        partes.append(" · ".join(detalle))
+        encabezado.append(" · ".join(detalle))
+    if zonas:
+        encabezado.append(f"📍 <b>Zonas afectadas:</b> {escape(texto_zonas(zonas))}")
+    if len(periodos) == 1:
+        encabezado.append(f"🕐 <b>Cuándo:</b> {periodos[0]}")
+    elif periodos:
+        encabezado.append("🕐 <b>Cuándo:</b>")
+        encabezado += [f"• {p}" for p in periodos]
+
+    secciones = ["\n".join(encabezado)]
     if a["descripcion"]:
-        partes.append(a["descripcion"][:500])
+        secciones.append("⚠️ <b>Qué informa el SMN:</b>\n" + "\n".join(escape(o) for o in oraciones(a["descripcion"][:700])))
     if a["instruccion"]:
-        partes.append("Recomendaciones del SMN:\n" + a["instruccion"][:700])
+        pasos = separar_numeradas(a["instruccion"][:1200])
+        if pasos:
+            previo, lista = pasos
+            lineas = ([escape(previo)] if previo else []) + [f"{n}. {escape(p)}" for n, p in enumerate(lista, 1)]
+        else:
+            lineas = [escape(o) for o in oraciones(a["instruccion"][:1200])]
+        secciones.append("✅ <b>Recomendaciones del SMN:</b>\n" + "\n".join(lineas))
     enlace = a["web"] if a["web"].startswith("http") else URL_ALERTAS_SMN
-    partes.append(f"Más info: {enlace}")
-    return "\n".join(partes)
+    secciones.append(f"Más info: {escape(enlace)}")
+    return "\n\n".join(secciones)
 
 
 def alertas_smn():
@@ -365,17 +436,17 @@ def alertas_smn():
         g = grupos.setdefault(clave, {"datos": a, "ids": [], "vigencias": [], "zonas": {}})
         if a["id"] not in g["ids"]:
             g["ids"].append(a["id"])
-        g["vigencias"].append((a["desde_iso"], a["desde"], a["hasta"]))
+        g["vigencias"].append((a["desde_iso"], a["hasta_iso"]))
         for n, f in a["zonas"].items():
             g["zonas"][n] = max(g["zonas"].get(n, 0), f)
 
     resultado = []
     for g in grupos.values():
-        vig = sorted(set(g["vigencias"]))
+        periodos = consolidar_vigencias(g["vigencias"])
         resultado.append({
             "ids": g["ids"],
-            "orden": vig[0][0],
-            "mensaje": mensaje_alerta(g["datos"], [(d, h) for _, d, h in vig], g["zonas"]),
+            "orden": periodos[0][0].isoformat() if periodos else "",
+            "mensaje": mensaje_alerta(g["datos"], [texto_periodo(i, f) for i, f in periodos], g["zonas"]),
         })
     resultado.sort(key=lambda r: r["orden"])
 
@@ -396,14 +467,25 @@ def revisar_alertas():
 
     nuevas = []
     for g in grupos:
-        # Cada alerta oficial se avisa una sola vez (se vuelve a avisar si el SMN suma un tramo nuevo)
-        if any("smn:" + i not in estado for i in g["ids"]):
-            nuevas.append(g["mensaje"])
-            for i in g["ids"]:
-                estado["smn:" + i] = ahora
+        # Una alerta se publica una sola vez. Se vuelve a publicar solo si cambia lo que se lee
+        # (por ejemplo, el SMN suma un tramo horario nuevo); si solo repite datos, no se avisa de nuevo.
+        huella = "smnmsg:" + hashlib.sha1(g["mensaje"].encode("utf-8")).hexdigest()[:16]
+        conocidos = [i for i in g["ids"] if "smn:" + i in estado]
+        if huella not in estado:
+            if len(conocidos) == len(g["ids"]):
+                pass                                  # ya se habia publicado antes de este formato: no se repite
+            else:
+                texto = g["mensaje"]
+                if conocidos:
+                    texto = ("🔄 <b>Aviso actualizado:</b> el SMN agregó tramos horarios a una alerta ya publicada.\n\n"
+                             + texto)
+                nuevas.append(texto)
+        estado[huella] = ahora
+        for i in g["ids"]:
+            estado["smn:" + i] = ahora
 
     if nuevas:
-        enviar_telegram("⚠️ ALERTA SMN - Misiones\n\n" + "\n\n".join(nuevas))
+        enviar_telegram("⚠️ <b>ALERTA SMN - Misiones</b>\n\n" + "\n\n".join(nuevas), html=True)
         print(f"Enviadas {len(nuevas)} alertas.")
     else:
         print("Sin alertas nuevas.")
