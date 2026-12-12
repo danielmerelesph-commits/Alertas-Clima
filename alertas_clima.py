@@ -3,9 +3,9 @@ Bot de clima para guardavidas (Posadas, Misiones) con datos oficiales del
 Servicio Meteorologico Nacional (SMN).
 
 Fuentes (las dos son publicas y oficiales del SMN):
-  1. Alertas meteorologicas en formato CAP (ssl.smn.gob.ar).
+  1. Alertas meteorologicas en formato CAP (ssl.smn.gob.ar), para cualquier zona de Misiones.
   2. Pronostico del modelo numerico WRF del SMN (datos abiertos en AWS, resolucion 4 km):
-     temperatura, viento y lluvia hora por hora para el punto de Posadas.
+     temperatura, viento y lluvia hora por hora para 9 puntos que cubren toda Misiones.
 
 Uso:
     export TELEGRAM_TOKEN="123456:ABC..."
@@ -31,12 +31,29 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from html import escape
 from math import cos, radians, sqrt
 from pathlib import Path
 
 # ---------- Configuracion ----------
-LAT, LON = -27.3671, -55.8961        # Posadas, Misiones
-NOMBRE_LUGAR = "Posadas"
+NOMBRE_LUGAR = "Misiones"
+
+# Puntos del pronostico (nombre, latitud, longitud), ordenados de mayor a menor cantidad de
+# habitantes (poblacion de cada municipio, Censo 2022 / IPEC Misiones). Posadas debe ir primero:
+# es el punto de referencia de las alertas. Con estos 9 puntos, cualquier lugar de la provincia
+# queda a menos de ~60 km de uno de ellos.
+PUNTOS = [
+    ("Posadas", -27.367, -55.897),               # 328.879 hab.
+    ("Oberá", -27.487, -55.120),                 # 77.803
+    ("Eldorado", -26.400, -54.640),              # 75.692
+    ("Puerto Iguazú", -25.600, -54.580),         # 54.903
+    ("El Soberbio", -27.300, -54.200),           # 27.166
+    ("San Pedro", -26.617, -54.117),             # 26.762
+    ("Aristóbulo del Valle", -27.100, -54.900),  # 20.475
+    ("San Javier", -27.870, -55.140),            # 15.557
+    ("San Antonio", -26.067, -53.733),           # municipio chico (no encontre la cifra exacta)
+]
+MAX_CARACTERES_MENSAJE = 3600        # si el pronostico es mas largo, se divide en varios mensajes
 ARCHIVO_ESTADO = Path(__file__).with_name("ultimos_avisos.json")
 
 # Alertas oficiales (CAP)
@@ -72,9 +89,12 @@ def descargar(url, cabeceras=None):
         return r.read().decode("utf-8", errors="replace")
 
 
-def enviar_telegram(texto):
+def enviar_telegram(texto, html=False):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    datos = urllib.parse.urlencode({"chat_id": CHAT_ID, "text": texto[:4000]}).encode()
+    campos = {"chat_id": CHAT_ID, "text": texto[:4000]}
+    if html:
+        campos["parse_mode"] = "HTML"      # solo para negritas en el pronostico
+    datos = urllib.parse.urlencode(campos).encode()
     with urllib.request.urlopen(url, data=datos, timeout=20) as r:
         r.read()
 
@@ -134,8 +154,85 @@ def _fecha_corta(iso):
     return f.strftime("%d/%m %H:%M") if f else ""
 
 
+# Contorno APROXIMADO de Misiones (lat, lon). Sirve para saber si un aviso del SMN toca la provincia
+# y a que zona (area alrededor de cada punto del pronostico) afecta.
+CONTORNO_MISIONES = [
+    (-27.55, -55.90), (-28.00, -55.62), (-28.15, -55.05), (-27.87, -55.05), (-27.58, -54.60),
+    (-27.30, -54.10), (-27.15, -53.75), (-26.60, -53.65), (-26.20, -53.62), (-25.80, -53.75),
+    (-25.55, -53.95), (-25.50, -54.55), (-25.60, -54.60), (-25.97, -54.60), (-26.40, -54.68),
+    (-26.80, -55.05), (-27.26, -55.55), (-27.37, -55.97),
+]
+_CELDAS = None
+
+
+def _punto_cercano(lat, lon):
+    """Indice del punto de PUNTOS mas cercano a (lat, lon)."""
+    mejor, k_mejor = None, 0
+    for k, (_, plat, plon) in enumerate(PUNTOS):
+        d = (lat - plat) ** 2 + ((lon - plon) * cos(radians(plat))) ** 2
+        if mejor is None or d < mejor:
+            mejor, k_mejor = d, k
+    return k_mejor
+
+
+def _celdas():
+    """Celdas de ~5 km dentro de Misiones, cada una asignada a su punto de pronostico mas cercano."""
+    global _CELDAS
+    if _CELDAS is None:
+        celdas = []
+        for i in range(60):
+            lat = -28.30 + 0.05 * i
+            for j in range(54):
+                lon = -56.10 + 0.05 * j
+                if punto_en_poligono(lat, lon, CONTORNO_MISIONES):
+                    celdas.append((lat, lon, _punto_cercano(lat, lon)))
+        _CELDAS = celdas
+    return _CELDAS
+
+
+def zonas_en_poligono(puntos):
+    """{punto: fraccion de su zona cubierta por el poligono del aviso} para los puntos tocados."""
+    celdas = _celdas()
+    lats = [p[0] for p in puntos]
+    lons = [p[1] for p in puntos]
+    lat0, lat1, lon0, lon1 = min(lats), max(lats), min(lons), max(lons)
+    total = [0] * len(PUNTOS)
+    dentro = [0] * len(PUNTOS)
+    for la, lo, k in celdas:
+        total[k] += 1
+        if lat0 <= la <= lat1 and lon0 <= lo <= lon1 and punto_en_poligono(la, lo, puntos):
+            dentro[k] += 1
+    zonas = {PUNTOS[k][0]: dentro[k] / total[k] for k in range(len(PUNTOS)) if dentro[k] and total[k]}
+    if not zonas:                       # poligono chico: se usan sus vertices
+        for la, lo in puntos:
+            if punto_en_poligono(la, lo, CONTORNO_MISIONES):
+                nombre = PUNTOS[_punto_cercano(la, lo)][0]
+                zonas[nombre] = max(zonas.get(nombre, 0), 0.1)
+    return zonas
+
+
+def texto_zonas(zonas):
+    if not zonas:
+        return ""
+    if all(zonas.get(n, 0) >= 0.5 for n, _, _ in PUNTOS):
+        return "📍 Zonas afectadas: toda Misiones"
+    partes = [n if zonas[n] >= 0.5 else f"{n} (parcial)" for n, _, _ in PUNTOS if n in zonas]
+    return "📍 Zonas afectadas: " + ", ".join(partes)
+
+
+URGENCIA = {"Immediate": "inmediata", "Expected": "esperada", "Future": "futura", "Past": "pasada"}
+CERTEZA = {"Observed": "observado", "Likely": "probable", "Possible": "posible", "Unlikely": "poco probable"}
+
+ETIQUETAS_CAP_VISTAS = set()   # campos que el SMN incluye en sus alertas (se muestran en el diagnostico)
+PARAMETROS_CAP_VISTOS = {}
+
+
+def _local(etiqueta):
+    return etiqueta.split("}")[-1]
+
+
 def leer_cap(xml_texto):
-    """Alertas vigentes de un archivo CAP que afectan a Posadas."""
+    """Alertas vigentes de un archivo CAP que afectan a alguna zona de Misiones."""
     try:
         raiz = ET.fromstring(xml_texto)
     except ET.ParseError:
@@ -154,15 +251,24 @@ def leer_cap(xml_texto):
         if expira and expira.tzinfo and expira < ahora:
             continue
 
+        for hijo in info:
+            ETIQUETAS_CAP_VISTAS.add(_local(hijo.tag))
+        for par in info.findall("cap:parameter", NS):
+            PARAMETROS_CAP_VISTOS[_texto(par, "valueName")] = _texto(par, "value")
+
         afecta = False
+        zonas = {}
         for area in info.findall("cap:area", NS):
             nombre = _texto(area, "areaDesc").lower()
             if any(p in nombre for p in PALABRAS_ZONA):
                 afecta = True
             for pol in area.findall("cap:polygon", NS):
                 puntos = parsear_poligono(pol.text or "")
-                if len(puntos) >= 3 and punto_en_poligono(LAT, LON, puntos):
-                    afecta = True
+                if len(puntos) >= 3:
+                    for n, f in zonas_en_poligono(puntos).items():
+                        zonas[n] = max(zonas.get(n, 0), f)
+        if zonas:
+            afecta = True
         if not afecta:
             continue
 
@@ -172,14 +278,51 @@ def leer_cap(xml_texto):
             "severidad": SEVERIDAD.get(_texto(info, "severity"), _texto(info, "severity")),
             "titulo": _texto(info, "headline"),
             "descripcion": _texto(info, "description"),
+            "zonas": zonas,
+            "urgencia": URGENCIA.get(_texto(info, "urgency"), ""),
+            "certeza": CERTEZA.get(_texto(info, "certainty"), ""),
+            "instruccion": _texto(info, "instruction"),   # recomendaciones, si el SMN las incluye
+            "web": _texto(info, "web"),
+            "desde_iso": _texto(info, "onset"),
             "desde": _fecha_corta(_texto(info, "onset")),
             "hasta": _fecha_corta(expira.isoformat()) if expira else "",
         })
     return resultado
 
 
+def mensaje_alerta(a, vigencias, zonas):
+    """Texto de una alerta. 'vigencias' = lista de (desde, hasta) cuando el SMN la publico en varios tramos."""
+    partes = [f"🚨 ALERTA OFICIAL SMN: {a['evento']} (severidad {a['severidad']})"]
+    if a["titulo"] and a["titulo"].strip().lower() != a["evento"].strip().lower():
+        partes.append(a["titulo"])
+    if zonas:
+        partes.append(texto_zonas(zonas))
+    if len(vigencias) == 1:
+        partes.append(f"Vigencia: {vigencias[0][0] or '?'} a {vigencias[0][1] or '?'}")
+    else:
+        partes.append("Vigencia:")
+        partes += [f"• {d or '?'} a {h or '?'}" for d, h in vigencias]
+    detalle = []
+    if a["urgencia"]:
+        detalle.append(f"Urgencia: {a['urgencia']}")
+    if a["certeza"]:
+        detalle.append(f"Certeza: {a['certeza']}")
+    if detalle:
+        partes.append(" · ".join(detalle))
+    if a["descripcion"]:
+        partes.append(a["descripcion"][:500])
+    if a["instruccion"]:
+        partes.append("Recomendaciones del SMN:\n" + a["instruccion"][:700])
+    enlace = a["web"] if a["web"].startswith("http") else URL_ALERTAS_SMN
+    partes.append(f"Más info: {enlace}")
+    return "\n".join(partes)
+
+
 def alertas_smn():
-    """Devuelve {clave: mensaje} con las alertas oficiales vigentes para Posadas."""
+    """Alertas oficiales vigentes para Misiones: lista de {'ids': [...], 'mensaje': texto}.
+
+    Si el SMN publica el mismo aviso en varios tramos horarios, se junta en un solo mensaje.
+    """
     enlaces, directos = [], []
     for feed in FEEDS_SMN:
         try:
@@ -215,41 +358,52 @@ def alertas_smn():
         except Exception as e:
             print(f"SMN alertas: no pude leer {url} ({e})")
 
-    alertas = {}
+    # Junta los avisos identicos que solo difieren en el tramo horario
+    grupos = {}
     for a in cruda:
-        partes = [f"🚨 ALERTA OFICIAL SMN: {a['evento']} (severidad {a['severidad']})"]
-        if a["titulo"]:
-            partes.append(a["titulo"])
-        if a["desde"] or a["hasta"]:
-            partes.append(f"Vigencia: {a['desde'] or '?'} a {a['hasta'] or '?'}")
-        if a["descripcion"]:
-            partes.append(a["descripcion"][:500])
-        partes.append(f"Más info: {URL_ALERTAS_SMN}")
-        alertas["smn:" + a["id"]] = "\n".join(partes)
+        clave = (a["evento"], a["severidad"], a["titulo"], a["descripcion"], a["instruccion"])
+        g = grupos.setdefault(clave, {"datos": a, "ids": [], "vigencias": [], "zonas": {}})
+        if a["id"] not in g["ids"]:
+            g["ids"].append(a["id"])
+        g["vigencias"].append((a["desde_iso"], a["desde"], a["hasta"]))
+        for n, f in a["zonas"].items():
+            g["zonas"][n] = max(g["zonas"].get(n, 0), f)
 
-    print(f"SMN alertas: {len(alertas)} alertas vigentes para Posadas.")
-    return alertas
+    resultado = []
+    for g in grupos.values():
+        vig = sorted(set(g["vigencias"]))
+        resultado.append({
+            "ids": g["ids"],
+            "orden": vig[0][0],
+            "mensaje": mensaje_alerta(g["datos"], [(d, h) for _, d, h in vig], g["zonas"]),
+        })
+    resultado.sort(key=lambda r: r["orden"])
+
+    print(f"SMN alertas: {len(resultado)} alertas vigentes para Misiones.")
+    return resultado
 
 
 def revisar_alertas():
     try:
-        alertas = alertas_smn()
+        grupos = alertas_smn()
     except Exception as e:
         print(f"SMN alertas: error inesperado ({e})")
-        alertas = {}
+        grupos = []
 
     ahora = time.time()
     estado = cargar_estado()
     estado = {k: v for k, v in estado.items() if ahora - v < 7 * 86400}
 
     nuevas = []
-    for clave, mensaje in alertas.items():
-        if clave not in estado:          # cada alerta oficial se avisa una sola vez
-            nuevas.append(mensaje)
-            estado[clave] = ahora
+    for g in grupos:
+        # Cada alerta oficial se avisa una sola vez (se vuelve a avisar si el SMN suma un tramo nuevo)
+        if any("smn:" + i not in estado for i in g["ids"]):
+            nuevas.append(g["mensaje"])
+            for i in g["ids"]:
+                estado["smn:" + i] = ahora
 
     if nuevas:
-        enviar_telegram("⚠️ ALERTA SMN - Posadas\n\n" + "\n\n".join(nuevas))
+        enviar_telegram("⚠️ ALERTA SMN - Misiones\n\n" + "\n\n".join(nuevas))
         print(f"Enviadas {len(nuevas)} alertas.")
     else:
         print("Sin alertas nuevas.")
@@ -331,21 +485,26 @@ def abrir_nc(ruta):
     return netCDF4.Dataset(ruta)
 
 
-def punto_mas_cercano(ds):
-    """(fila, columna, lat, lon, distancia_km) del punto de la grilla mas cercano a Posadas."""
+def puntos_mas_cercanos(ds):
+    """Para cada punto de PUNTOS: (fila, columna, lat, lon, distancia_km) de la celda mas cercana."""
     import numpy as np
     lat = np.ma.filled(ds.variables["lat"][:], np.nan).astype("float64")
     lon = np.ma.filled(ds.variables["lon"][:], np.nan).astype("float64")
     if lat.ndim == 3:
         lat, lon = lat[0], lon[0]
-    if lat.ndim == 1:                      # grilla regular
-        j = int(np.nanargmin(np.abs(lat - LAT)))
-        i = int(np.nanargmin(np.abs(lon - LON)))
-        d2 = (lat[j] - LAT) ** 2 + ((lon[i] - LON) * cos(radians(LAT))) ** 2
-        return j, i, float(lat[j]), float(lon[i]), 111.19 * sqrt(d2)
-    d = (lat - LAT) ** 2 + ((lon - LON) * cos(radians(LAT))) ** 2
-    j, i = np.unravel_index(np.nanargmin(d), d.shape)
-    return int(j), int(i), float(lat[j, i]), float(lon[j, i]), 111.19 * sqrt(float(d[j, i]))
+    resultado = []
+    for _, plat, plon in PUNTOS:
+        if lat.ndim == 1:                  # grilla regular
+            j = int(np.nanargmin(np.abs(lat - plat)))
+            i = int(np.nanargmin(np.abs(lon - plon)))
+            d2 = (lat[j] - plat) ** 2 + ((lon[i] - plon) * cos(radians(plat))) ** 2
+            resultado.append((j, i, float(lat[j]), float(lon[i]), 111.19 * sqrt(d2)))
+        else:
+            d = (lat - plat) ** 2 + ((lon - plon) * cos(radians(plat))) ** 2
+            j, i = np.unravel_index(np.nanargmin(d), d.shape)
+            resultado.append((int(j), int(i), float(lat[j, i]), float(lon[j, i]),
+                              111.19 * sqrt(float(d[j, i]))))
+    return resultado
 
 
 def _valor(ds, nombre, j, i):
@@ -359,17 +518,21 @@ def _valor(ds, nombre, j, i):
 
 
 def leer_instante(ruta, idx=None):
+    """Valores de todos los puntos en un archivo: ({punto: {variable: valor}}, idx)."""
     ds = abrir_nc(ruta)
     try:
         if idx is None:
-            idx = punto_mas_cercano(ds)
-        return {v: _valor(ds, v, idx[0], idx[1]) for v in VARIABLES}, idx
+            idx = puntos_mas_cercanos(ds)
+        datos = {}
+        for (nombre, _, _), (j, i, *_) in zip(PUNTOS, idx):
+            datos[nombre] = {v: _valor(ds, v, j, i) for v in VARIABLES}
+        return datos, idx
     finally:
         ds.close()
 
 
 def obtener_series(ciclo, leads):
-    """Descarga los archivos horarios y devuelve {lead: valores en el punto de Posadas}.
+    """Descarga los archivos horarios y devuelve {lead: {punto: valores}}.
 
     Las descargas van en paralelo, pero la lectura de los archivos NetCDF se hace de a uno
     en el hilo principal: la libreria netCDF4/HDF5 no es segura entre hilos (se cuelga).
@@ -406,66 +569,137 @@ def _rango(a, b):
     return _num(a) if _num(a) == _num(b) else f"{_num(a)}–{_num(b)}"
 
 
-def resumir_bloque(nombre, ini, fin, desde, por_hora):
-    """Texto de un tramo del dia, o None si ya paso / no hay datos."""
+def analizar_tramo(ini, fin, desde, por_hora):
+    """Datos de un tramo del dia para un punto (dict), o None si ya paso / no hay datos."""
     inst = [por_hora[h] for h in range(max(ini, desde), fin) if h in por_hora]
     if not inst:
         return None
-
     temps = [d["T2"] for d in inst if d["T2"] is not None]
     vientos = [(d["magViento10"] * 3.6, d["dirViento10"]) for d in inst if d["magViento10"] is not None]
     lluvias = [por_hora[h]["PP"] for h in range(max(ini + 1, desde + 1), fin + 1)
                if h in por_hora and por_hora[h]["PP"] is not None]
-
-    partes = []
-    if temps:
-        partes.append(f"{_rango(min(temps), max(temps))} °C")
-    if vientos:
-        vmin = min(v for v, _ in vientos)
-        vmax, dmax = max(vientos, key=lambda x: x[0])
-        txt = f"viento {_rango(vmin, vmax)} km/h"
-        if dmax is not None:
-            txt += f" del {cardinal(dmax)}"
-        partes.append(txt)
-    total = sum(lluvias)
-    if total < 0.2:
-        partes.append("sin lluvia")
-    else:
-        fmt = f"{total:.1f}" if total < 10 else f"{total:.0f}"
-        partes.append(f"lluvia {fmt} mm (máx. {max(lluvias):.1f} mm/h)")
-    return f"• {nombre} ({ini}–{fin} h): " + " · ".join(partes)
+    vmax, dmax = max(vientos, key=lambda x: x[0]) if vientos else (None, None)
+    return {
+        "tmin": min(temps) if temps else None,
+        "tmax": max(temps) if temps else None,
+        "vmin": min(v for v, _ in vientos) if vientos else None,
+        "vmax": vmax,
+        "dir": dmax,
+        "lluvia": sum(lluvias),
+        "lluvia_max": max(lluvias) if lluvias else 0.0,
+    }
 
 
-def armar_texto(series, leads, horas, ciclo, desde, actualizacion):
-    por_hora = {h: series[l] for h, l in zip(horas, leads)}
-    hoy_txt = datetime.now(HUSO_ARG).strftime("%d/%m")
-    if actualizacion:
-        titulo = f"🔄 Actualización del pronóstico del SMN ({hoy_txt}, {desde} hs) - {NOMBRE_LUGAR}"
-    else:
-        titulo = f"📅 Pronóstico del SMN para hoy ({hoy_txt}) - {NOMBRE_LUGAR}"
-    lineas = [titulo]
-
-    temps = [por_hora[h]["T2"] for h in horas if h < 24 and por_hora[h]["T2"] is not None]
-    if temps:
-        lineas.append(f"🌡️ Temperatura: {_rango(min(temps), max(temps)).replace('–', ' a ')} °C")
-
-    hay_bloques = False
+def analizar_punto(por_hora, desde):
+    """Temperatura del dia y tramos restantes de un punto. None si no hay datos."""
+    temps = [d["T2"] for h, d in por_hora.items() if h < 24 and d["T2"] is not None]
+    tramos = []
     for nombre, ini, fin in BLOQUES:
-        linea = resumir_bloque(nombre, ini, fin, desde, por_hora)
-        if linea:
-            lineas.append(linea)
-            hay_bloques = True
-    if not hay_bloques:
+        t = analizar_tramo(ini, fin, desde, por_hora)
+        if t:
+            t["nombre"] = nombre
+            tramos.append(t)
+    if not tramos:
         return None
+    return {"tmin": min(temps) if temps else None, "tmax": max(temps) if temps else None, "tramos": tramos}
 
-    lineas.append(
-        f"Fuente: modelo numérico oficial del SMN (ciclo {ciclo:%H} UTC, 4 km). "
-        "Es un pronóstico de modelo, no incluye ráfagas ni probabilidad de tormenta."
-    )
+
+def _mm(x):
+    return f"{x:.1f}" if x < 10 else f"{x:.0f}"
+
+
+def texto_punto(nombre, info):
+    """Bloque de un punto: titulo con la temperatura del dia y una linea por tramo."""
+    titulo = f"<b>📍 {escape(nombre)}</b>"
+    if info["tmin"] is not None:
+        titulo += f" · {_rango(info['tmin'], info['tmax']).replace('–', ' a ')} °C"
+    lineas = [titulo]
+    for t in info["tramos"]:
+        partes = []
+        if t["tmin"] is not None:
+            partes.append(f"{_rango(t['tmin'], t['tmax'])}°")
+        if t["vmax"] is not None:
+            viento = f"💨 {_rango(t['vmin'], t['vmax'])} km/h"
+            if t["dir"] is not None:
+                viento += f" del {cardinal(t['dir'])}"
+            partes.append(viento)
+        if t["lluvia"] >= 0.2:
+            lluvia = f"🌧️ {_mm(t['lluvia'])} mm"
+            if t["lluvia_max"] >= 5:
+                lluvia += f" (máx. {t['lluvia_max']:.0f} mm/h)"
+            partes.append(lluvia)
+        lineas.append(f"{t['nombre']}: " + " · ".join(partes))
     return "\n".join(lineas)
 
 
+def texto_resumen(infos):
+    """Resumen de toda la provincia para leer de un vistazo (lluvia, viento y temperaturas)."""
+    lineas = ["<b>Resumen</b>"]
+
+    con_lluvia = []
+    for nombre, info in infos.items():
+        total = sum(t["lluvia"] for t in info["tramos"])
+        if total >= 0.2:
+            pico = max(info["tramos"], key=lambda t: t["lluvia"])
+            con_lluvia.append(f"{escape(nombre)} {_mm(total)} mm ({pico['nombre'].lower()})")
+    if con_lluvia:
+        lineas.append("🌧️ Lluvia: " + ", ".join(con_lluvia))
+    else:
+        lineas.append("🌧️ Sin lluvia prevista en ningún punto")
+
+    vientos = [(t["vmax"], t["dir"], nombre, t["nombre"])
+               for nombre, info in infos.items() for t in info["tramos"] if t["vmax"] is not None]
+    if vientos:
+        v, d, nombre, tramo = max(vientos, key=lambda x: x[0])
+        dirtxt = f" del {cardinal(d)}" if d is not None else ""
+        lineas.append(f"💨 Viento más fuerte: {_num(v)} km/h{dirtxt} ({escape(nombre)}, {tramo.lower()})")
+
+    con_temp = [(info["tmax"], info["tmin"], nombre) for nombre, info in infos.items()
+                if info["tmax"] is not None]
+    if con_temp:
+        tmax, _, n_max = max(con_temp, key=lambda x: x[0])
+        tmin, n_min = min(((i, n) for _, i, n in con_temp), key=lambda x: x[0])
+        lineas.append(f"🌡️ Máx. {_num(tmax)} °C ({escape(n_max)}) · Mín. {_num(tmin)} °C ({escape(n_min)})")
+    return "\n".join(lineas)
+
+
+def armar_mensajes(series, leads, horas, ciclo, desde, actualizacion):
+    """Lista de mensajes (normalmente uno; se divide si supera el limite de Telegram)."""
+    hoy_txt = datetime.now(HUSO_ARG).strftime("%d/%m")
+    if actualizacion:
+        titulo = f"🔄 <b>Actualización del pronóstico del SMN</b> ({hoy_txt}, {desde} hs) - {NOMBRE_LUGAR}"
+    else:
+        titulo = f"📅 <b>Pronóstico del SMN para hoy</b> ({hoy_txt}) - {NOMBRE_LUGAR}"
+    tramos = [f"{n} {max(ini, desde)}–{fin} h" for n, ini, fin in BLOQUES if fin > desde]
+    encabezado = titulo + "\n" + " · ".join(tramos)
+
+    infos = {}
+    for nombre, _, _ in PUNTOS:          # el orden de PUNTOS es de mayor a menor cantidad de habitantes
+        por_hora = {h: series[l][nombre] for h, l in zip(horas, leads)}
+        info = analizar_punto(por_hora, desde)
+        if info:
+            infos[nombre] = info
+    if not infos:
+        return None
+
+    pie = (f"Fuente: modelo numérico oficial del SMN (ciclo {ciclo:%H} UTC, 4 km). "
+           "La lluvia solo aparece donde el modelo la prevé. Es un pronóstico de modelo: "
+           "no incluye ráfagas ni probabilidad de tormenta.")
+
+    mensajes, actual = [], encabezado + "\n\n" + texto_resumen(infos)
+    cabecera_cont = titulo + " (continuación)"
+    for nombre, info in infos.items():
+        b = texto_punto(nombre, info)
+        if len(actual) + len(b) + 2 > MAX_CARACTERES_MENSAJE:
+            mensajes.append(actual)
+            actual = cabecera_cont
+        actual += "\n\n" + b
+    mensajes.append(actual + "\n\n" + pie)
+    return mensajes
+
+
 def calcular_pronostico(actualizacion=False):
+    """Devuelve la lista de mensajes del pronostico para todos los puntos."""
     ahora_arg = datetime.now(HUSO_ARG)
     desde = max(ahora_arg.hour, 6) if actualizacion else 6
     instantes = instantes_locales(desde)
@@ -477,16 +711,17 @@ def calcular_pronostico(actualizacion=False):
     print(f"Pronostico: usando el ciclo {ciclo:%Y-%m-%d %H} UTC, horas {min(leads)} a {max(leads)}.")
 
     series, idx = obtener_series(ciclo, leads)
-    print(f"Pronostico: punto de grilla a {idx[4]:.1f} km de {NOMBRE_LUGAR} (lat {idx[2]:.3f}, lon {idx[3]:.3f}).")
-    texto = armar_texto(series, leads, horas, ciclo, desde, actualizacion)
-    if not texto:
+    for (nombre, _, _), (_, _, glat, glon, dist) in zip(PUNTOS, idx):
+        print(f"Pronostico: {nombre}: celda del modelo a {dist:.1f} km (lat {glat:.3f}, lon {glon:.3f}).")
+    mensajes = armar_mensajes(series, leads, horas, ciclo, desde, actualizacion)
+    if not mensajes:
         raise RuntimeError("El modelo no devolvio datos utilizables para armar el pronostico.")
-    return texto
+    return mensajes
 
 
 def pronostico_diario(actualizacion=False):
     try:
-        texto = calcular_pronostico(actualizacion)
+        mensajes = calcular_pronostico(actualizacion)
     except Exception as e:
         print(f"Pronostico: {type(e).__name__}: {e}")
         sys.exit(1)
@@ -496,11 +731,14 @@ def pronostico_diario(actualizacion=False):
     except Exception:
         vigentes = {}
     if vigentes:
-        texto += (f"\n\n⚠️ Hay {len(vigentes)} alerta(s) oficial(es) vigente(s) para la zona. "
-                  f"Más info: {URL_ALERTAS_SMN}")
+        mensajes[-1] += (f"\n\n⚠️ Hay {len(vigentes)} alerta(s) oficial(es) vigente(s) para Misiones. "
+                         f"Más info: {URL_ALERTAS_SMN}")
 
-    enviar_telegram(texto)
-    print("Pronostico enviado.")
+    for k, mensaje in enumerate(mensajes):
+        if k:
+            time.sleep(1)
+        enviar_telegram(mensaje, html=True)
+    print(f"Pronostico enviado ({len(mensajes)} mensaje/s).")
 
 
 # ======================= Diagnostico =======================
@@ -529,22 +767,27 @@ def diagnostico():
                 try:
                     print("Variables:", ", ".join(ds.variables.keys()))
                     print("Dimensiones:", {k: len(v) for k, v in ds.dimensions.items()})
-                    idx = punto_mas_cercano(ds)
-                    print(f"Punto de la grilla mas cercano a {NOMBRE_LUGAR}: "
-                          f"lat {idx[2]:.3f}, lon {idx[3]:.3f} ({idx[4]:.1f} km)")
-                    print("Valores en ese punto:", {v: _valor(ds, v, idx[0], idx[1]) for v in VARIABLES})
+                    idx = puntos_mas_cercanos(ds)
+                    for (nombre, plat, plon), (j, i, glat, glon, dist) in zip(PUNTOS, idx):
+                        vals = {v: _valor(ds, v, j, i) for v in VARIABLES}
+                        print(f"{nombre} ({plat}, {plon}): celda a {dist:.1f} km (lat {glat:.3f}, lon {glon:.3f}) -> {vals}")
                 finally:
                     ds.close()
-            print("\n--- Asi quedaria el mensaje de las 8 ---")
-            print(calcular_pronostico(False))
+            print("\n--- Asi quedaria el pronostico de las 8 ---")
+            for m in calcular_pronostico(False):
+                print(m)
+                print("--- (fin del mensaje) ---")
     except (Exception, SystemExit) as e:
         print(f"FALLO: {type(e).__name__}: {e}")
 
     print("\n[2] Alertas oficiales (CAP)")
     try:
-        for mensaje in alertas_smn().values():
+        for g in alertas_smn():
             print("---")
-            print(mensaje)
+            print(g["mensaje"])
+        print("Campos que el SMN incluye en sus alertas:", ", ".join(sorted(ETIQUETAS_CAP_VISTAS)) or "(ninguna alerta vigente para ver)")
+        if PARAMETROS_CAP_VISTOS:
+            print("Parametros extra de las alertas:", PARAMETROS_CAP_VISTOS)
     except Exception as e:
         print(f"FALLO: {e}")
     print("\n===== FIN DEL DIAGNOSTICO =====")
