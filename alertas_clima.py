@@ -17,6 +17,11 @@ Uso:
     python alertas_clima.py --test                         # mensaje de prueba + diagnostico
     python alertas_clima.py --diagnostico                  # solo diagnostico (no manda nada)
 
+Comandos (los administradores del canal le escriben al bot en un chat privado):
+    /alertas  (o /estado)   el bot revisa los avisos del SMN y cuenta que encontro y que descarto
+    /publicar               publica en el canal las alertas encontradas (o /publicar 2 para una sola)
+Se atienden en la siguiente revision automatica de alertas.
+
 El pronostico necesita:  pip install netCDF4 numpy
 """
 
@@ -64,7 +69,9 @@ FEEDS_SMN = [
     "https://ssl.smn.gob.ar/feeds/CAP/avisocortoplazo/rss_acpCAP.xml",
 ]
 MAX_ALERTAS_SMN_A_LEER = 40
-PALABRAS_ZONA = ("misiones", "posadas")
+PALABRAS_ZONA = ("misiones", "posadas", "oberá", "obera", "eldorado", "iguazú", "iguazu", "apóstoles", "apostoles",
+                 "cainguás", "cainguas", "candelaria", "guaraní", "guarani", "montecarlo", "san ignacio",
+                 "san javier", "leandro n. alem")
 URL_ALERTAS_SMN = "https://www.smn.gob.ar/alertas"
 
 # Pronostico: modelo WRF del SMN en datos abiertos de AWS
@@ -74,6 +81,7 @@ BLOQUES = (("Mañana", 6, 12), ("Tarde", 12, 19), ("Noche", 19, 24))  # horas lo
 UMBRAL_VIENTO_FUERTE_KMH = 30      # se marca "viento fuerte" si el modelo prevé viento medio >= a esto
 UMBRAL_LLUVIA_INTENSA_MMH = 10     # se marca "lluvia intensa" si el modelo prevé >= a esto en una hora
 RECORDATORIO_MINUTOS = 120         # se avisa que una alerta empieza cuando faltan hasta ~2 horas
+VENTANA_ALERTAS_HORAS = 12         # solo se publican alertas activas o que empiezan dentro de estas horas
 # Color de cada alerta del SMN segun la severidad del aviso (campo "severity" del CAP)
 COLOR_ALERTA = {"Minor": ("⚪", "leve"), "Moderate": ("🟡", "amarilla"),
                 "Severe": ("🟠", "naranja"), "Extreme": ("🔴", "roja")}
@@ -98,9 +106,9 @@ def descargar(url, cabeceras=None):
         return r.read().decode("utf-8", errors="replace")
 
 
-def enviar_telegram(texto, html=False, silencioso=False):
+def enviar_telegram(texto, html=False, silencioso=False, chat_id=None):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    campos = {"chat_id": CHAT_ID, "text": texto[:4000]}
+    campos = {"chat_id": chat_id or CHAT_ID, "text": texto[:4000]}
     if html:
         campos["parse_mode"] = "HTML"      # negritas
     if silencioso:
@@ -235,6 +243,7 @@ def texto_zonas(zonas):
 URGENCIA = {"Immediate": "inmediata", "Expected": "esperada", "Future": "futura", "Past": "pasada"}
 CERTEZA = {"Observed": "observado", "Likely": "probable", "Possible": "posible", "Unlikely": "poco probable"}
 
+RESUMEN_CAP = {"archivos": 0, "vencidas": 0, "otra_zona": 0, "otros": 0}   # que descarto la ultima consulta
 ETIQUETAS_CAP_VISTAS = set()   # campos que el SMN incluye en sus alertas (se muestran en el diagnostico)
 PARAMETROS_CAP_VISTOS = {}
 
@@ -243,15 +252,25 @@ def _local(etiqueta):
     return etiqueta.split("}")[-1]
 
 
-def leer_cap(xml_texto):
-    """Alertas vigentes de un archivo CAP que afectan a alguna zona de Misiones."""
+def leer_cap(xml_texto, origen=""):
+    """Alertas vigentes de un archivo CAP que afectan a alguna zona de Misiones.
+
+    Deja en el registro que hizo con cada aviso (aceptado o descartado y por que).
+    """
+    nombre_arch = origen.rsplit("/", 1)[-1][:60] if origen else "listado"
     try:
         raiz = ET.fromstring(xml_texto)
     except ET.ParseError:
+        print(f"SMN alertas: {nombre_arch}: no es un aviso CAP (no se pudo leer como XML)")
         return []
     if not raiz.tag.endswith("}alert") and raiz.tag != "alert":
+        print(f"SMN alertas: {nombre_arch}: no es un aviso CAP")
         return []
-    if _texto(raiz, "status") != "Actual" or _texto(raiz, "msgType") == "Cancel":
+    RESUMEN_CAP["archivos"] += 1
+    estado_cap, tipo_cap = _texto(raiz, "status"), _texto(raiz, "msgType")
+    if estado_cap != "Actual" or tipo_cap == "Cancel":
+        RESUMEN_CAP["otros"] += 1
+        print(f"SMN alertas: {nombre_arch}: descartado (estado {estado_cap}, tipo {tipo_cap})")
         return []
 
     ident = _texto(raiz, "identifier")
@@ -259,8 +278,13 @@ def leer_cap(xml_texto):
     resultado = []
 
     for info in raiz.findall("cap:info", NS):
+        evento = _texto(info, "event") or "Alerta"
+        sev = _texto(info, "severity")
+        etiqueta = f"{nombre_arch}: {evento} (severidad {sev})"
         expira = _fecha(_texto(info, "expires"))
         if expira and expira.tzinfo and expira < ahora:
+            RESUMEN_CAP["vencidas"] += 1
+            print(f"SMN alertas: {etiqueta} descartado: ya vencio ({_fecha_corta(expira.isoformat())})")
             continue
 
         for hijo in info:
@@ -270,25 +294,38 @@ def leer_cap(xml_texto):
 
         afecta = False
         zonas = {}
+        puntos_area, nombres_area = [], []
         for area in info.findall("cap:area", NS):
-            nombre = _texto(area, "areaDesc").lower()
-            if any(p in nombre for p in PALABRAS_ZONA):
+            nombre = _texto(area, "areaDesc")
+            if nombre:
+                nombres_area.append(nombre)
+            if any(p in nombre.lower() for p in PALABRAS_ZONA):
                 afecta = True
             for pol in area.findall("cap:polygon", NS):
                 puntos = parsear_poligono(pol.text or "")
                 if len(puntos) >= 3:
+                    puntos_area += puntos
                     for n, f in zonas_en_poligono(puntos).items():
                         zonas[n] = max(zonas.get(n, 0), f)
         if zonas:
             afecta = True
         if not afecta:
+            RESUMEN_CAP["otra_zona"] += 1
+            if puntos_area:
+                las, los = [p[0] for p in puntos_area], [p[1] for p in puntos_area]
+                donde = f"area lat {min(las):.1f} a {max(las):.1f}, lon {min(los):.1f} a {max(los):.1f}"
+            else:
+                donde = "sin poligono"
+            texto_area = f" | areaDesc: {', '.join(nombres_area)[:120]}" if nombres_area else ""
+            print(f"SMN alertas: {etiqueta} descartado: no alcanza a Misiones ({donde}{texto_area})")
             continue
+        print(f"SMN alertas: {etiqueta} ACEPTADO, zonas: {', '.join(zonas) or 'por nombre del area'}")
 
         resultado.append({
             "id": ident,
-            "evento": _texto(info, "event") or "Alerta",
-            "severidad": SEVERIDAD.get(_texto(info, "severity"), _texto(info, "severity")),
-            "sev_raw": _texto(info, "severity"),
+            "evento": evento,
+            "severidad": SEVERIDAD.get(sev, sev),
+            "sev_raw": sev,
             "titulo": _texto(info, "headline"),
             "descripcion": _texto(info, "description"),
             "zonas": zonas,
@@ -461,6 +498,8 @@ ESTADO_FEEDS = {"leidos": 0, "fallidos": 0}   # cuantos listados del SMN se pudi
 def alertas_smn():
     """Alertas oficiales vigentes que alcanzan a Misiones (una por aviso, con sus tramos horarios juntos)."""
     ESTADO_FEEDS["leidos"] = ESTADO_FEEDS["fallidos"] = 0
+    for k in RESUMEN_CAP:
+        RESUMEN_CAP[k] = 0
     enlaces, directos = [], []
     for feed in FEEDS_SMN:
         try:
@@ -470,7 +509,7 @@ def alertas_smn():
             print(f"SMN alertas: no pude leer {feed} ({e})")
             continue
         ESTADO_FEEDS["leidos"] += 1
-        muestra = " ".join(texto[:300].split())
+        muestra = " ".join(texto[:1500 if len(texto) <= 2000 else 600].split())
         print(f"SMN alertas: {feed} -> {len(texto)} caracteres. Muestra: {muestra}")
         if "<alert" in texto[:2000] and "urn:oasis:names:tc:emergency:cap" in texto[:3000]:
             directos.append(texto)
@@ -491,10 +530,10 @@ def alertas_smn():
 
     cruda = []
     for texto in directos:
-        cruda += leer_cap(texto)
+        cruda += leer_cap(texto, "listado")
     for url in enlaces:
         try:
-            cruda += leer_cap(descargar(url))
+            cruda += leer_cap(descargar(url), url)
         except Exception as e:
             print(f"SMN alertas: no pude leer {url} ({e})")
 
@@ -560,6 +599,169 @@ def mensaje_fin(rec, fin):
             "Si el SMN emite avisos nuevos, llegarán por este canal.")
 
 
+def periodos_en_ventana(g, ahora, horas=None):
+    """Tramos de la alerta que estan activos ahora o empiezan dentro de las proximas 'horas' horas."""
+    limite = ahora + timedelta(hours=horas or VENTANA_ALERTAS_HORAS)
+    return [(i, f) for i, f in g["periodos"] if i <= limite and f >= ahora]
+
+
+def clave_tramo(g, ini):
+    return f"tramo:{g['grupo']}:{ini.isoformat()}"
+
+
+def huella_grupo(g):
+    return "smnmsg:" + hashlib.sha1(g["mensaje"].encode("utf-8")).hexdigest()[:16]
+
+
+def api_telegram(metodo, parametros=None):
+    url = f"https://api.telegram.org/bot{TOKEN}/{metodo}"
+    datos = urllib.parse.urlencode(parametros or {}).encode()
+    with urllib.request.urlopen(url, data=datos, timeout=20) as r:
+        return json.load(r)
+
+
+def admins_del_canal():
+    """Ids de las personas administradoras del canal (el bot no cuenta)."""
+    try:
+        r = api_telegram("getChatAdministrators", {"chat_id": CHAT_ID})
+        return {a["user"]["id"] for a in r.get("result", []) if not a["user"].get("is_bot")}
+    except Exception as e:
+        print(f"Comandos: no pude obtener los administradores del canal ({e})")
+        return set()
+
+
+def avisar_admins(texto):
+    """Mensaje privado a los administradores (solo llega a quien ya inicio el chat con el bot)."""
+    for uid in admins_del_canal():
+        try:
+            enviar_telegram(texto, html=True, chat_id=uid)
+        except Exception as e:
+            print(f"Aviso privado: no se pudo enviar a {uid} ({e})")
+
+
+def reporte_estado(info, estado, publicadas=None):
+    ahora = datetime.now(HUSO_ARG)
+    lineas = [f"🔎 <b>Revisión de alertas del SMN</b> · {DIAS_CORTOS[ahora.weekday()]} {ahora:%d/%m %H:%M}"]
+    total = ESTADO_FEEDS["leidos"] + ESTADO_FEEDS["fallidos"]
+    if not info["leido"]:
+        lineas.append("⚠️ <b>No pude leer los listados del SMN.</b> Revisá smn.gob.ar/alertas")
+    else:
+        lineas.append(f"Listados del SMN leídos: {ESTADO_FEEDS['leidos']} de {total} · avisos revisados: {RESUMEN_CAP['archivos']}")
+    grupos = info["grupos"]
+    if grupos:
+        lineas.append(f"\n<b>Alertas vigentes para Misiones: {len(grupos)}</b>")
+        for n, g in enumerate(grupos, 1):
+            emoji, color = color_alerta(g["sev"])
+            zonas = texto_zonas(g["zonas"]) or "Misiones"
+            periodos = "\n".join("      " + texto_periodo(i, f) for i, f in g["periodos"])
+            situacion = (publicadas or {}).get(g["grupo"], "fuera")
+            if situacion == "publicada":
+                estado_pub = "✅ ya publicada en el canal"
+            elif situacion == "parcial":
+                estado_pub = "✅ publicada; los tramos posteriores se publican cuando falten menos de 12 h"
+            else:
+                limite = ahora + timedelta(hours=VENTANA_ALERTAS_HORAS)
+                futuros = [i for i, _ in g["periodos"] if i > limite]
+                cuando = ""
+                if futuros:
+                    t = min(futuros) - timedelta(hours=VENTANA_ALERTAS_HORAS)
+                    cuando = f" (desde el {DIAS_CORTOS[t.weekday()]} {t:%d/%m %H:%M})"
+                estado_pub = f"🕒 empieza en más de {VENTANA_ALERTAS_HORAS} h: se publicará sola{cuando}"
+            lineas.append(f"{n}. {emoji} {escape(g['evento'])} (alerta {color}) · {escape(zonas)}\n   {estado_pub}\n{periodos}")
+        lineas.append("\nPara enviarla(s) al canal: /publicar (todas) o /publicar 1 (solo la 1).")
+    else:
+        lineas.append("\n🟢 Ninguna alerta vigente para Misiones en los listados del SMN.")
+        lineas.append("Si en la web ves una, todavía no está en esos listados o viene en un formato que el bot no reconoce. "
+                      "En ese caso podés publicarla vos directamente en el canal.")
+    lineas.append(f"\nDescartados: {RESUMEN_CAP['vencidas']} vencidos · {RESUMEN_CAP['otra_zona']} de otras zonas · {RESUMEN_CAP['otros']} de prueba o cancelados")
+    lineas.append(f"Último pronóstico enviado: {estado.get('_pronostico') or 'ninguno registrado'}")
+    return "\n".join(lineas)
+
+
+AYUDA_BOT = ("Hola. Este bot publica en el canal el pronóstico y las alertas oficiales del SMN para Misiones.\n"
+             "Si sos administrador del canal, escribí /alertas y el bot revisa los avisos del SMN y te cuenta qué encontró "
+             "(la respuesta llega en la próxima revisión, unos minutos). Con /publicar enviás al canal las alertas que encontró.")
+
+
+def procesar_comandos(estado, info, publicadas=None):
+    """Atiende /alertas y /estado de los administradores. No debe romper nunca la revision de alertas."""
+    try:
+        r = api_telegram("getUpdates", {"offset": estado.get("_update_offset", 0), "timeout": 0,
+                                         "allowed_updates": json.dumps(["message"])})
+    except Exception as e:
+        print(f"Comandos: no pude leer los mensajes ({e})")
+        return
+    admins = None
+    for u in r.get("result", []):
+        estado["_update_offset"] = u["update_id"] + 1
+        m = u.get("message") or {}
+        chat = m.get("chat") or {}
+        texto = (m.get("text") or "").strip().lower()
+        if chat.get("type") != "private" or not texto.startswith("/"):
+            continue
+        comando = texto.split()[0].split("@")[0]
+        destino, usuario = chat["id"], (m.get("from") or {}).get("id")
+        try:
+            if comando in ("/alertas", "/estado"):
+                if admins is None:
+                    admins = admins_del_canal()
+                if usuario in admins:
+                    enviar_telegram(reporte_estado(info, estado, publicadas), html=True, chat_id=destino)
+                    print(f"Comandos: respondi {comando} a {usuario}.")
+                else:
+                    enviar_telegram("Este comando es solo para administradores del canal.", chat_id=destino)
+            elif comando == "/publicar":
+                if admins is None:
+                    admins = admins_del_canal()
+                if usuario not in admins:
+                    enviar_telegram("Este comando es solo para administradores del canal.", chat_id=destino)
+                    continue
+                grupos = info["grupos"]
+                if not info["leido"]:
+                    enviar_telegram("Ahora no pude leer los listados del SMN, así que no tengo alertas para publicar. "
+                                    "Si la ves en la web, publicala vos directamente en el canal.", chat_id=destino)
+                    continue
+                if not grupos:
+                    enviar_telegram("No hay alertas vigentes para Misiones en los listados del SMN para publicar.", chat_id=destino)
+                    continue
+                partes = texto.split()
+                elegidos = grupos
+                if len(partes) > 1 and partes[1].isdigit():
+                    n = int(partes[1])
+                    if not 1 <= n <= len(grupos):
+                        enviar_telegram(f"No existe la alerta {n}. Hay {len(grupos)} (escribí /alertas para verlas).", chat_id=destino)
+                        continue
+                    elegidos = [grupos[n - 1]]
+                ts_pub = time.time()
+                publicadas = dict(publicadas or {})
+                for g in elegidos:
+                    enviar_telegram(g["mensaje"], html=True)       # al canal, con sonido (sin importar la ventana de 12 h)
+                    for i, _ in g["periodos"]:                      # el aviso automatico no repite estos tramos
+                        estado[clave_tramo(g, i)] = ts_pub
+                    publicadas[g["grupo"]] = "publicada"
+                nombres = ", ".join(g["evento"] for g in elegidos)
+                enviar_telegram(f"✅ Publiqué en el canal {len(elegidos)} alerta(s): {nombres}.", chat_id=destino)
+                print(f"Comandos: {usuario} publico {len(elegidos)} alerta(s) en el canal.")
+            else:
+                enviar_telegram(AYUDA_BOT, chat_id=destino)
+        except Exception as e:
+            print(f"Comandos: no pude responder a {destino} ({e})")
+
+
+def vigilar_lectura(estado, info):
+    """Si el bot no puede leer los listados del SMN varias veces seguidas, avisa en privado a los administradores."""
+    if info["leido"]:
+        if estado.get("_aviso_falla"):
+            avisar_admins("✅ Se recuperó la lectura de los listados del SMN.")
+        estado["_fallos"], estado["_aviso_falla"] = 0, False
+        return
+    estado["_fallos"] = estado.get("_fallos", 0) + 1
+    if estado["_fallos"] >= 3 and not estado.get("_aviso_falla"):
+        avisar_admins(f"⚠️ <b>El bot no pudo leer los listados del SMN en las últimas {estado['_fallos']} revisiones.</b> "
+                      "Mientras tanto, revisá smn.gob.ar/alertas.")
+        estado["_aviso_falla"] = True
+
+
 def revisar_alertas():
     info = consultar_alertas()
     grupos = info["grupos"]
@@ -570,23 +772,42 @@ def revisar_alertas():
     estado = {k: v for k, v in estado.items()
               if k.startswith("_") or (isinstance(v, (int, float)) and ts - v < 7 * 86400)}
 
+    try:
+        vigilar_lectura(estado, info)
+    except Exception as e:
+        print(f"Vigilancia: error inesperado ({e})")
+
     nuevas, con_sonido, silenciosos = [], [], []
+    publicadas = {}             # situacion de cada aviso: publicada / parcial / fuera (empieza despues de la ventana)
+    limite = ahora + timedelta(hours=VENTANA_ALERTAS_HORAS)
     for g in grupos:
-        # Una alerta se publica una sola vez. Se vuelve a publicar solo si cambia lo que se lee
-        # (por ejemplo, el SMN suma un tramo horario nuevo); si solo repite datos, no se avisa de nuevo.
-        huella = "smnmsg:" + hashlib.sha1(g["mensaje"].encode("utf-8")).hexdigest()[:16]
-        conocidos = [i for i in g["ids"] if "smn:" + i in estado]
+        # Solo se publican los tramos activos o que empiezan dentro de las proximas VENTANA_ALERTAS_HORAS horas.
+        # Los que empiezan despues esperan y se publican solos cuando entren en la ventana.
+        ventana = periodos_en_ventana(g, ahora)
+        claves = [clave_tramo(g, i) for i, _ in g["periodos"]]
+        ya_algun_tramo = any(c in estado for c in claves)
         recien_publicada = False
-        if huella not in estado and len(conocidos) != len(g["ids"]):
-            texto = g["mensaje"]
-            if conocidos:
-                texto = ("🔄 <b>Aviso actualizado:</b> el SMN agregó tramos horarios a una alerta ya publicada.\n\n"
-                         + texto)
-            nuevas.append(texto)
-            recien_publicada = True
-        estado[huella] = ts
-        for i in g["ids"]:
-            estado["smn:" + i] = ts
+
+        if not ya_algun_tramo and all("smn:" + i in estado for i in g["ids"]):
+            for c in claves:                       # aviso publicado antes de esta version: se registra sin repetirlo
+                estado[c] = ts
+        else:
+            pendientes = [(i, f) for i, f in ventana if clave_tramo(g, i) not in estado]
+            if pendientes:
+                texto = mensaje_alerta(g["datos"], [texto_periodo(i, f) for i, f in ventana], g["zonas"])
+                if ya_algun_tramo:
+                    texto = ("🔄 <b>Aviso actualizado:</b> un nuevo tramo horario de esta alerta entra en las próximas "
+                             f"{VENTANA_ALERTAS_HORAS} h.\n\n" + texto)
+                nuevas.append(texto)
+                recien_publicada = True
+                for i, _ in pendientes:
+                    estado[clave_tramo(g, i)] = ts
+
+        hay_publicado = any(c in estado for c in claves)
+        hay_futuro = any(i > limite for i, _ in g["periodos"])
+        publicadas[g["grupo"]] = ("parcial" if hay_futuro else "publicada") if hay_publicado else "fuera"
+        if not hay_publicado:
+            continue                               # todavia no se publico nada de este aviso: sin recordatorios ni fin
 
         # Seguimiento: recordatorio antes de cada tramo y registro del fin
         rec = seguimiento.setdefault(g["grupo"], {"recordados": [], "fin_avisado": False})
@@ -619,6 +840,14 @@ def revisar_alertas():
         enviar_telegram(texto, html=True, silencioso=True)
     enviados = len(nuevas) + len(con_sonido) + len(silenciosos)
     print(f"Enviados {enviados} mensajes ({len(nuevas)} alertas, {len(con_sonido)} recordatorios, {len(silenciosos)} fines)." if enviados else "Sin novedades en las alertas.")
+    esperando = [g["evento"] for g in grupos if publicadas.get(g["grupo"]) == "fuera"]
+    if esperando:
+        print(f"Alertas que empiezan en mas de {VENTANA_ALERTAS_HORAS} h (esperando para publicarse): {', '.join(esperando)}")
+
+    try:
+        procesar_comandos(estado, info, publicadas)    # despues de lo automatico, para que el informe sea exacto
+    except Exception as e:
+        print(f"Comandos: error inesperado ({e})")
 
     estado["_alertas"] = seguimiento
     guardar_estado(estado)
@@ -823,36 +1052,37 @@ def _mm(x):
 
 
 def linea_semaforo(alertas):
-    """Primera linea del pronostico: estado de las alertas oficiales del SMN, con color."""
+    """Primera linea del pronostico: estado de las alertas oficiales del SMN en las proximas horas, con color."""
     if alertas is None:
         return None
     if not alertas["leido"]:
         return "⚪ <b>No pude consultar las alertas del SMN.</b> Revisá smn.gob.ar/alertas"
-    grupos = alertas["grupos"]
-    if not grupos:
-        return f"🟢 <b>Sin alertas vigentes del SMN</b> en Misiones (revisado {alertas['hora']})"
     ahora = datetime.now(HUSO_ARG)
-    activas = [g for g in grupos if any(i <= ahora <= f for i, f in g["periodos"])]
-    base = activas or grupos
+    en_ventana = [(g, periodos_en_ventana(g, ahora)) for g in alertas["grupos"]]
+    en_ventana = [(g, p) for g, p in en_ventana if p]
+    if not en_ventana:
+        return (f"🟢 <b>Sin alertas del SMN para las próximas {VENTANA_ALERTAS_HORAS} h</b> en Misiones "
+                f"(revisado {alertas['hora']})")
+    activas = [g for g, p in en_ventana if any(i <= ahora <= f for i, f in p)]
+    base = activas or [g for g, _ in en_ventana]
     peor = max(base, key=lambda g: ORDEN_SEVERIDAD.get(g["sev"], 0))
     emoji, color = color_alerta(peor["sev"])
     eventos = ", ".join(dict.fromkeys(g["evento"] for g in base))
     if activas:
         return f"{emoji} <b>Alerta {color} activa del SMN:</b> {escape(eventos)}. Ver el aviso completo."
-    inicios = [i for g in base for i, _ in g["periodos"] if i > ahora]
+    inicios = [i for _, p in en_ventana for i, _ in p if i > ahora]
     cuando = f" desde {DIAS_CORTOS[min(inicios).weekday()]} {min(inicios):%d/%m %H:%M}" if inicios else ""
     return f"{emoji} <b>Alerta {color} próxima del SMN:</b> {escape(eventos)}{cuando}. Ver el aviso completo."
 
 
 def alertas_de_hoy_por_zona(alertas):
-    """{zona: aviso mas severo que la toca hoy}."""
+    """{zona: aviso mas severo que la toca en las proximas horas}."""
     if not alertas or not alertas["leido"]:
         return {}
     ahora = datetime.now(HUSO_ARG)
-    fin_dia = ahora.replace(hour=23, minute=59, second=59, microsecond=0)
     resultado = {}
     for g in alertas["grupos"]:
-        if not any(i <= fin_dia and f >= ahora for i, f in g["periodos"]):
+        if not periodos_en_ventana(g, ahora):
             continue
         for zona in g["zonas"]:
             previo = resultado.get(zona)
