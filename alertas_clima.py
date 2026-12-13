@@ -18,8 +18,9 @@ Uso:
     python alertas_clima.py --diagnostico                  # solo diagnostico (no manda nada)
 
 Comandos (los administradores del canal le escriben al bot en un chat privado):
-    /alertas  (o /estado)   el bot revisa los avisos del SMN y cuenta que encontro y que descarto
-    /publicar               publica en el canal las alertas encontradas (o /publicar 2 para una sola)
+    /alertas  (o /estado)   revisa los avisos del SMN y te cuenta alertas encontradas y clima (no publica nada)
+    /revisar                igual que /alertas, y ademas publica en el canal TODAS las alertas encontradas
+    /publicar               solo publica en el canal las alertas encontradas (o /publicar 2 para una sola)
 Se atienden en la siguiente revision automatica de alertas.
 
 El pronostico necesita:  pip install netCDF4 numpy
@@ -678,13 +679,41 @@ def reporte_estado(info, estado, publicadas=None):
     return "\n".join(lineas)
 
 
-AYUDA_BOT = ("Hola. Este bot publica en el canal el pronóstico y las alertas oficiales del SMN para Misiones.\n"
-             "Si sos administrador del canal, escribí /alertas y el bot revisa los avisos del SMN y te cuenta qué encontró "
-             "(la respuesta llega en la próxima revisión, unos minutos). Con /publicar enviás al canal las alertas que encontró.")
+AYUDA_BOT = ("Hola. Este bot publica en el canal el pronóstico y las alertas oficiales del SMN para Misiones.\n\n"
+             "Comandos para administradores del canal:\n"
+             "/alertas → te cuenta qué alertas hay y cómo está el clima (no publica nada)\n"
+             "/revisar → lo mismo y además publica en el canal todas las alertas que encuentre\n"
+             "/publicar → solo publica en el canal las alertas encontradas (o /publicar 2 para una sola)\n\n"
+             "La respuesta llega en la próxima revisión automática, en unos minutos.")
+
+
+def publicar_alertas(elegidos, estado, publicadas):
+    """Publica avisos en el canal (con sonido) sin importar la ventana de 12 h ni lo que ya se publico solo."""
+    ts_pub = time.time()
+    publicadas = dict(publicadas or {})
+    for g in elegidos:
+        enviar_telegram(g["mensaje"], html=True)
+        for i, _ in g["periodos"]:                  # la revision automatica no repite estos tramos
+            estado[clave_tramo(g, i)] = ts_pub
+        publicadas[g["grupo"]] = "publicada"
+    return publicadas
+
+
+def enviar_clima_privado(destino, info):
+    """Pronostico de lo que queda del dia, en privado, para quien lo pidio."""
+    try:
+        mensajes = calcular_pronostico(True, info)
+    except Exception as e:
+        enviar_telegram(f"No pude armar el pronóstico del clima ahora ({type(e).__name__}: {e}).", chat_id=destino)
+        return
+    for k, mensaje in enumerate(mensajes):
+        if k:
+            time.sleep(1)
+        enviar_telegram(mensaje, html=True, chat_id=destino)
 
 
 def procesar_comandos(estado, info, publicadas=None):
-    """Atiende /alertas y /estado de los administradores. No debe romper nunca la revision de alertas."""
+    """Atiende /alertas, /revisar y /publicar de los administradores. No debe romper nunca la revision de alertas."""
     try:
         r = api_telegram("getUpdates", {"offset": estado.get("_update_offset", 0), "timeout": 0,
                                          "allowed_updates": json.dumps(["message"])})
@@ -702,21 +731,33 @@ def procesar_comandos(estado, info, publicadas=None):
         comando = texto.split()[0].split("@")[0]
         destino, usuario = chat["id"], (m.get("from") or {}).get("id")
         try:
-            if comando in ("/alertas", "/estado"):
-                if admins is None:
-                    admins = admins_del_canal()
-                if usuario in admins:
-                    enviar_telegram(reporte_estado(info, estado, publicadas), html=True, chat_id=destino)
-                    print(f"Comandos: respondi {comando} a {usuario}.")
-                else:
-                    enviar_telegram("Este comando es solo para administradores del canal.", chat_id=destino)
-            elif comando == "/publicar":
-                if admins is None:
-                    admins = admins_del_canal()
-                if usuario not in admins:
-                    enviar_telegram("Este comando es solo para administradores del canal.", chat_id=destino)
-                    continue
-                grupos = info["grupos"]
+            if comando not in ("/alertas", "/estado", "/revisar", "/publicar"):
+                enviar_telegram(AYUDA_BOT, chat_id=destino)
+                continue
+            if admins is None:
+                admins = admins_del_canal()
+            if usuario not in admins:
+                enviar_telegram("Este comando es solo para administradores del canal.", chat_id=destino)
+                continue
+
+            grupos = info["grupos"]
+            if comando in ("/alertas", "/estado", "/revisar"):
+                aviso = None
+                if comando == "/revisar":
+                    if not info["leido"]:
+                        aviso = ("⚠️ No pude leer los listados del SMN, así que no publiqué nada. "
+                                 "Si ves una alerta en la web, publicala vos directamente en el canal.")
+                    elif not grupos:
+                        aviso = "No había alertas vigentes para Misiones: no publiqué nada en el canal."
+                    else:
+                        publicadas = publicar_alertas(grupos, estado, publicadas)
+                        aviso = f"✅ Publiqué en el canal {len(grupos)} alerta(s): " + ", ".join(g["evento"] for g in grupos) + "."
+                if aviso:
+                    enviar_telegram(aviso, chat_id=destino)
+                enviar_telegram(reporte_estado(info, estado, publicadas), html=True, chat_id=destino)
+                enviar_clima_privado(destino, info)
+                print(f"Comandos: respondi {comando} a {usuario}.")
+            else:   # /publicar
                 if not info["leido"]:
                     enviar_telegram("Ahora no pude leer los listados del SMN, así que no tengo alertas para publicar. "
                                     "Si la ves en la web, publicala vos directamente en el canal.", chat_id=destino)
@@ -732,18 +773,10 @@ def procesar_comandos(estado, info, publicadas=None):
                         enviar_telegram(f"No existe la alerta {n}. Hay {len(grupos)} (escribí /alertas para verlas).", chat_id=destino)
                         continue
                     elegidos = [grupos[n - 1]]
-                ts_pub = time.time()
-                publicadas = dict(publicadas or {})
-                for g in elegidos:
-                    enviar_telegram(g["mensaje"], html=True)       # al canal, con sonido (sin importar la ventana de 12 h)
-                    for i, _ in g["periodos"]:                      # el aviso automatico no repite estos tramos
-                        estado[clave_tramo(g, i)] = ts_pub
-                    publicadas[g["grupo"]] = "publicada"
-                nombres = ", ".join(g["evento"] for g in elegidos)
-                enviar_telegram(f"✅ Publiqué en el canal {len(elegidos)} alerta(s): {nombres}.", chat_id=destino)
+                publicadas = publicar_alertas(elegidos, estado, publicadas)
+                enviar_telegram(f"✅ Publiqué en el canal {len(elegidos)} alerta(s): " + ", ".join(g["evento"] for g in elegidos) + ".",
+                                chat_id=destino)
                 print(f"Comandos: {usuario} publico {len(elegidos)} alerta(s) en el canal.")
-            else:
-                enviar_telegram(AYUDA_BOT, chat_id=destino)
         except Exception as e:
             print(f"Comandos: no pude responder a {destino} ({e})")
 
@@ -1191,9 +1224,13 @@ def armar_mensajes(series, leads, horas, ciclo, desde, actualizacion, alertas=No
     hoy_por_zona = alertas_de_hoy_por_zona(alertas)
     sin_datos_alertas = alertas is None or not alertas["leido"]
 
-    pie = (f"Fuente: modelo numérico oficial del SMN (ciclo {ciclo:%H} UTC, 4 km) y alertas oficiales del SMN. "
-           "Colores: 🟢 sin alerta · 🟡 amarilla · 🟠 naranja · 🔴 roja. "
-           "El modelo no informa tormentas eléctricas ni ráfagas: eso lo avisa el SMN en sus alertas.")
+    pie = ("<b>Colores de cada zona</b>\n"
+           "🟢 Sin alerta\n"
+           "🟡 Alerta amarilla\n"
+           "🟠 Alerta naranja\n"
+           "🔴 Alerta roja\n\n"
+           f"Fuente: modelo numérico oficial del SMN (ciclo {ciclo:%H} UTC, 4 km) y alertas oficiales del SMN.\n"
+           "ℹ️ El modelo no informa tormentas eléctricas ni ráfagas: eso lo avisa el SMN en sus alertas.")
 
     arranque = [encabezado]
     semaforo = linea_semaforo(alertas)
