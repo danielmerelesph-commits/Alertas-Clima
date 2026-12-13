@@ -245,6 +245,7 @@ URGENCIA = {"Immediate": "inmediata", "Expected": "esperada", "Future": "futura"
 CERTEZA = {"Observed": "observado", "Likely": "probable", "Possible": "posible", "Unlikely": "poco probable"}
 
 RESUMEN_CAP = {"archivos": 0, "vencidas": 0, "otra_zona": 0, "otros": 0}   # que descarto la ultima consulta
+ETIQUETAS_RAIZ_VISTAS = set()  # campos de la raiz de cada aviso (para el diagnostico)
 ETIQUETAS_CAP_VISTAS = set()   # campos que el SMN incluye en sus alertas (se muestran en el diagnostico)
 PARAMETROS_CAP_VISTOS = {}
 
@@ -268,6 +269,10 @@ def leer_cap(xml_texto, origen=""):
         print(f"SMN alertas: {nombre_arch}: no es un aviso CAP")
         return []
     RESUMEN_CAP["archivos"] += 1
+    for hijo in raiz:
+        ETIQUETAS_RAIZ_VISTAS.add(_local(hijo.tag))
+    # <references> = avisos anteriores que este reemplaza (formato "emisor,identificador,fecha")
+    referencias = [t.split(",")[1] for t in _texto(raiz, "references").split() if t.count(",") >= 2]
     estado_cap, tipo_cap = _texto(raiz, "status"), _texto(raiz, "msgType")
     if estado_cap != "Actual" or tipo_cap == "Cancel":
         RESUMEN_CAP["otros"] += 1
@@ -334,6 +339,7 @@ def leer_cap(xml_texto, origen=""):
             "certeza": CERTEZA.get(_texto(info, "certainty"), ""),
             "instruccion": _texto(info, "instruction"),   # recomendaciones, si el SMN las incluye
             "web": _texto(info, "web"),
+            "referencias": referencias,
             "desde_iso": _texto(info, "onset"),
             "hasta_iso": expira.isoformat() if expira else "",
         })
@@ -461,6 +467,13 @@ def mensaje_alerta(a, periodos, zonas):
         encabezado.append(escape(a["titulo"]))
     if zonas:
         encabezado.append(f"📍 <b>Zonas afectadas:</b> {emoji} {escape(texto_zonas(zonas))}")
+    detalle = []
+    if a["certeza"]:
+        detalle.append(f"Certeza: {a['certeza']}")
+    if a["urgencia"]:
+        detalle.append(f"Urgencia: {a['urgencia']}")
+    if detalle:
+        encabezado.append(" · ".join(detalle))
     if len(periodos) == 1:
         encabezado.append(f"🕐 <b>Cuándo:</b> {periodos[0]}")
     elif periodos:
@@ -483,13 +496,8 @@ def mensaje_alerta(a, periodos, zonas):
             lineas = [escape(o) for o in oraciones(a["instruccion"][:1200])]
         secciones.append("✅ <b>Recomendaciones del SMN:</b>\n" + "\n".join(lineas))
 
-    pie = []
-    if a["certeza"]:
-        pie.append(f"Certeza: {a['certeza']}")
-    if a["urgencia"]:
-        pie.append(f"Urgencia: {a['urgencia']}")
     enlace = a["web"] if a["web"].startswith("http") else URL_ALERTAS_SMN
-    secciones.append((" · ".join(pie) + "\n" if pie else "") + f"Más info: {escape(enlace)}")
+    secciones.append(f"Más info: {escape(enlace)}")
     return "\n\n".join(secciones)
 
 
@@ -538,24 +546,45 @@ def alertas_smn():
         except Exception as e:
             print(f"SMN alertas: no pude leer {url} ({e})")
 
-    # Junta los avisos identicos que solo difieren en el tramo horario
+    # Si el SMN publico una actualizacion que reemplaza a otros avisos, se descartan los reemplazados
+    reemplazados = {ref for a in cruda for ref in a.get("referencias", [])}
+    antes = len(cruda)
+    cruda = [a for a in cruda if a["id"] not in reemplazados]
+    if len(cruda) != antes:
+        print(f"SMN alertas: {antes - len(cruda)} aviso(s) reemplazado(s) por una actualizacion del SMN.")
+
+    # Junta los avisos que dicen lo mismo y solo difieren en el tramo horario, la urgencia o espacios en el texto
+    norm = lambda t: " ".join((t or "").split())
     grupos = {}
     for a in cruda:
-        clave = (a["evento"], a["severidad"], a["titulo"], a["descripcion"], a["instruccion"])
-        g = grupos.setdefault(clave, {"datos": a, "ids": [], "vigencias": [], "zonas": {}})
+        titulo = norm(a["titulo"])
+        if titulo.lower() == a["evento"].strip().lower():
+            titulo = ""                                   # el titulo repetido o vacio no distingue avisos
+        clave = (a["evento"], a["severidad"], titulo, norm(a["descripcion"]), norm(a["instruccion"]))
+        g = grupos.setdefault(clave, {"datos": a, "ids": [], "vigencias": [], "zonas": {}, "antiguos": set(), "urgencias": set()})
         if a["id"] not in g["ids"]:
             g["ids"].append(a["id"])
         g["vigencias"].append((a["desde_iso"], a["hasta_iso"]))
         for n, f in a["zonas"].items():
             g["zonas"][n] = max(g["zonas"].get(n, 0), f)
+        if a["urgencia"]:
+            g["urgencias"].add(a["urgencia"])
+        # identificador que se usaba antes (sin normalizar el texto): permite reconocer lo ya publicado
+        g["antiguos"].add(hashlib.sha1(repr((a["evento"], a["severidad"], a["titulo"], a["descripcion"],
+                                              a["instruccion"])).encode("utf-8")).hexdigest()[:12])
 
+    ORDEN_URGENCIA = {"inmediata": 4, "esperada": 3, "futura": 2, "pasada": 1}
     resultado = []
     for clave, g in grupos.items():
         periodos = consolidar_vigencias(g["vigencias"])
-        datos = g["datos"]
+        datos = dict(g["datos"])
+        if g["urgencias"]:
+            datos["urgencia"] = max(g["urgencias"], key=lambda u: ORDEN_URGENCIA.get(u, 0))   # la mas urgente
+        grupo = hashlib.sha1(repr(clave).encode("utf-8")).hexdigest()[:12]
         resultado.append({
             "ids": g["ids"],
-            "grupo": hashlib.sha1(repr(clave).encode("utf-8")).hexdigest()[:12],
+            "grupo": grupo,
+            "hashes_antiguos": sorted(g["antiguos"] - {grupo}),
             "orden": periodos[0][0].isoformat() if periodos else "",
             "evento": datos["evento"],
             "sev": datos["sev_raw"],
@@ -818,14 +847,20 @@ def revisar_alertas():
         # Los que empiezan despues esperan y se publican solos cuando entren en la ventana.
         ventana = periodos_en_ventana(g, ahora)
         claves = [clave_tramo(g, i) for i, _ in g["periodos"]]
-        ya_algun_tramo = any(c in estado for c in claves)
+        hashes = [g["grupo"]] + g.get("hashes_antiguos", [])     # incluye como se identificaba el aviso antes
+        for h in hashes[1:]:                                       # seguimiento (recordatorios/fin) de la identificacion anterior
+            previo = seguimiento.pop(h, None)
+            if previo and g["grupo"] not in seguimiento:
+                seguimiento[g["grupo"]] = previo
+        tramo_publicado = lambda ini: any(f"tramo:{h}:{ini.isoformat()}" in estado for h in hashes)
+        ya_algun_tramo = any(k.startswith(f"tramo:{h}:") for h in hashes for k in estado)
         recien_publicada = False
 
         if not ya_algun_tramo and all("smn:" + i in estado for i in g["ids"]):
             for c in claves:                       # aviso publicado antes de esta version: se registra sin repetirlo
                 estado[c] = ts
         else:
-            pendientes = [(i, f) for i, f in ventana if clave_tramo(g, i) not in estado]
+            pendientes = [(i, f) for i, f in ventana if not tramo_publicado(i)]
             if pendientes:
                 texto = mensaje_alerta(g["datos"], [texto_periodo(i, f) for i, f in ventana], g["zonas"])
                 if ya_algun_tramo:
@@ -836,7 +871,7 @@ def revisar_alertas():
                 for i, _ in pendientes:
                     estado[clave_tramo(g, i)] = ts
 
-        hay_publicado = any(c in estado for c in claves)
+        hay_publicado = any(tramo_publicado(i) for i, _ in g["periodos"])
         hay_futuro = any(i > limite for i, _ in g["periodos"])
         publicadas[g["grupo"]] = ("parcial" if hay_futuro else "publicada") if hay_publicado else "fuera"
         if not hay_publicado:
@@ -1349,6 +1384,7 @@ def diagnostico():
             print(g["mensaje"])
         print(f"Listados del SMN leidos: {ESTADO_FEEDS['leidos']} (con error: {ESTADO_FEEDS['fallidos']})")
         print("Campos que el SMN incluye en sus alertas:", ", ".join(sorted(ETIQUETAS_CAP_VISTAS)) or "(ninguna alerta vigente para ver)")
+        print("Campos de la cabecera de cada aviso:", ", ".join(sorted(ETIQUETAS_RAIZ_VISTAS)) or "(ninguno)")
         if PARAMETROS_CAP_VISTOS:
             print("Parametros extra de las alertas:", PARAMETROS_CAP_VISTOS)
     except Exception as e:
