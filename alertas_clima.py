@@ -21,6 +21,9 @@ Comandos (los administradores del canal le escriben al bot en un chat privado):
     /alertas  (o /estado)   revisa los avisos del SMN y te cuenta alertas encontradas y clima (no publica nada)
     /revisar                igual que /alertas, y ademas publica en el canal TODAS las alertas encontradas
     /publicar               solo publica en el canal las alertas encontradas (o /publicar 2 para una sola)
+    /ceses                  muestra los ceses de alerta pendientes de publicar y los que estan en observacion
+    /publicarcese 1         publica en el canal un cese pendiente (o /publicarcese todos)
+    /descartarcese 1        descarta un cese pendiente sin publicarlo
 Se atienden en la siguiente revision automatica de alertas.
 
 El pronostico necesita:  pip install netCDF4 numpy
@@ -83,6 +86,12 @@ UMBRAL_VIENTO_FUERTE_KMH = 30      # se marca "viento fuerte" si el modelo prev�
 UMBRAL_LLUVIA_INTENSA_MMH = 10     # se marca "lluvia intensa" si el modelo prevé >= a esto en una hora
 RECORDATORIO_MINUTOS = 120         # se avisa que una alerta empieza cuando faltan hasta ~2 horas
 VENTANA_ALERTAS_HORAS = 12         # solo se publican alertas activas o que empiezan dentro de estas horas
+ESPERA_FIN_MINUTOS = 30            # el aviso de fin espera este tiempo, por si el SMN publica una alerta que continua
+CONFIRMACION_FIN_MINUTOS = 10      # el fin se confirma con dos revisiones separadas por al menos este tiempo
+APROBAR_CESES = True               # True: un cese de alerta va primero a tu contacto y solo se publica si lo pedis
+VENCER_CESE_PENDIENTE_HORAS = 48   # un cese pendiente que nadie responde se descarta pasado este tiempo
+# Ids de Telegram a los que se avisa de un posible cese (separados por coma). Vacio = administradores del canal.
+CONTACTOS_CESES = os.environ.get("TELEGRAM_CONTACTOS_CESES", "")
 # Color de cada alerta del SMN segun la severidad del aviso (campo "severity" del CAP)
 COLOR_ALERTA = {"Minor": ("⚪", "leve"), "Moderate": ("🟡", "amarilla"),
                 "Severe": ("🟠", "naranja"), "Extreme": ("🔴", "roja")}
@@ -244,7 +253,8 @@ def texto_zonas(zonas):
 URGENCIA = {"Immediate": "inmediata", "Expected": "esperada", "Future": "futura", "Past": "pasada"}
 CERTEZA = {"Observed": "observado", "Likely": "probable", "Possible": "posible", "Unlikely": "poco probable"}
 
-RESUMEN_CAP = {"archivos": 0, "vencidas": 0, "otra_zona": 0, "otros": 0}   # que descarto la ultima consulta
+CANCELADOS_VISTOS = set()   # avisos que el SMN cancelo de forma explicita (ceses)
+RESUMEN_CAP = {"archivos": 0, "vencidas": 0, "otra_zona": 0, "otros": 0, "ilegibles": 0}   # que descarto la ultima consulta
 ETIQUETAS_RAIZ_VISTAS = set()  # campos de la raiz de cada aviso (para el diagnostico)
 ETIQUETAS_CAP_VISTAS = set()   # campos que el SMN incluye en sus alertas (se muestran en el diagnostico)
 PARAMETROS_CAP_VISTOS = {}
@@ -264,6 +274,8 @@ def leer_cap(xml_texto, origen=""):
         raiz = ET.fromstring(xml_texto)
     except ET.ParseError:
         print(f"SMN alertas: {nombre_arch}: no es un aviso CAP (no se pudo leer como XML)")
+        if "CAP_" in origen or origen.endswith(".xml"):
+            RESUMEN_CAP["ilegibles"] += 1          # un aviso que no se pudo leer: queda la duda
         return []
     if not raiz.tag.endswith("}alert") and raiz.tag != "alert":
         print(f"SMN alertas: {nombre_arch}: no es un aviso CAP")
@@ -274,6 +286,10 @@ def leer_cap(xml_texto, origen=""):
     # <references> = avisos anteriores que este reemplaza (formato "emisor,identificador,fecha")
     referencias = [t.split(",")[1] for t in _texto(raiz, "references").split() if t.count(",") >= 2]
     estado_cap, tipo_cap = _texto(raiz, "status"), _texto(raiz, "msgType")
+    if estado_cap == "Actual" and tipo_cap == "Cancel":
+        CANCELADOS_VISTOS.update(referencias)
+        print(f"SMN alertas: {nombre_arch}: cancelacion (cese) de {len(referencias)} aviso(s)")
+        return []
     if estado_cap != "Actual" or tipo_cap == "Cancel":
         RESUMEN_CAP["otros"] += 1
         print(f"SMN alertas: {nombre_arch}: descartado (estado {estado_cap}, tipo {tipo_cap})")
@@ -501,12 +517,13 @@ def mensaje_alerta(a, periodos, zonas):
     return "\n\n".join(secciones)
 
 
-ESTADO_FEEDS = {"leidos": 0, "fallidos": 0}   # cuantos listados del SMN se pudieron leer en la ultima consulta
+ESTADO_FEEDS = {"leidos": 0, "fallidos": 0, "archivos_fallidos": 0}   # cuantos listados del SMN se pudieron leer en la ultima consulta
 
 
 def alertas_smn():
     """Alertas oficiales vigentes que alcanzan a Misiones (una por aviso, con sus tramos horarios juntos)."""
-    ESTADO_FEEDS["leidos"] = ESTADO_FEEDS["fallidos"] = 0
+    ESTADO_FEEDS["leidos"] = ESTADO_FEEDS["fallidos"] = ESTADO_FEEDS["archivos_fallidos"] = 0
+    CANCELADOS_VISTOS.clear()
     for k in RESUMEN_CAP:
         RESUMEN_CAP[k] = 0
     enlaces, directos = [], []
@@ -545,9 +562,11 @@ def alertas_smn():
             cruda += leer_cap(descargar(url), url)
         except Exception as e:
             print(f"SMN alertas: no pude leer {url} ({e})")
+            if "CAP_" in url or url.endswith(".xml"):
+                ESTADO_FEEDS["archivos_fallidos"] += 1    # podria ser un aviso: queda la duda
 
     # Si el SMN publico una actualizacion que reemplaza a otros avisos, se descartan los reemplazados
-    reemplazados = {ref for a in cruda for ref in a.get("referencias", [])}
+    reemplazados = {ref for a in cruda for ref in a.get("referencias", [])} | CANCELADOS_VISTOS
     antes = len(cruda)
     cruda = [a for a in cruda if a["id"] not in reemplazados]
     if len(cruda) != antes:
@@ -561,7 +580,7 @@ def alertas_smn():
         if titulo.lower() == a["evento"].strip().lower():
             titulo = ""                                   # el titulo repetido o vacio no distingue avisos
         clave = (a["evento"], a["severidad"], titulo, norm(a["descripcion"]), norm(a["instruccion"]))
-        g = grupos.setdefault(clave, {"datos": a, "ids": [], "vigencias": [], "zonas": {}, "antiguos": set(), "urgencias": set()})
+        g = grupos.setdefault(clave, {"datos": a, "ids": [], "vigencias": [], "zonas": {}, "antiguos": set(), "urgencias": set(), "refs": set()})
         if a["id"] not in g["ids"]:
             g["ids"].append(a["id"])
         g["vigencias"].append((a["desde_iso"], a["hasta_iso"]))
@@ -569,6 +588,7 @@ def alertas_smn():
             g["zonas"][n] = max(g["zonas"].get(n, 0), f)
         if a["urgencia"]:
             g["urgencias"].add(a["urgencia"])
+        g["refs"].update(a.get("referencias", []))
         # identificador que se usaba antes (sin normalizar el texto): permite reconocer lo ya publicado
         g["antiguos"].add(hashlib.sha1(repr((a["evento"], a["severidad"], a["titulo"], a["descripcion"],
                                               a["instruccion"])).encode("utf-8")).hexdigest()[:12])
@@ -585,6 +605,7 @@ def alertas_smn():
             "ids": g["ids"],
             "grupo": grupo,
             "hashes_antiguos": sorted(g["antiguos"] - {grupo}),
+            "referencias": sorted(g["refs"]),
             "orden": periodos[0][0].isoformat() if periodos else "",
             "evento": datos["evento"],
             "sev": datos["sev_raw"],
@@ -601,14 +622,68 @@ def alertas_smn():
 
 
 def consultar_alertas():
-    """Alertas vigentes + si se pudieron leer los listados del SMN (para no decir 'sin alertas' si no se pudo mirar)."""
+    """Alertas vigentes + si se pudieron leer los listados del SMN y si queda alguna duda en la lectura."""
+    dudas = []
     try:
         grupos = alertas_smn()
         leido = ESTADO_FEEDS["leidos"] > 0
+        if not leido:
+            dudas.append("no se pudo leer ningún listado del SMN")
+        if ESTADO_FEEDS["fallidos"]:
+            dudas.append(f"{ESTADO_FEEDS['fallidos']} listado(s) del SMN sin leer")
+        if ESTADO_FEEDS["archivos_fallidos"]:
+            dudas.append(f"{ESTADO_FEEDS['archivos_fallidos']} aviso(s) que no se pudieron descargar")
+        if RESUMEN_CAP["ilegibles"]:
+            dudas.append(f"{RESUMEN_CAP['ilegibles']} aviso(s) que no se pudieron interpretar")
     except Exception as e:
         print(f"SMN alertas: error inesperado ({e})")
         grupos, leido = [], False
-    return {"leido": leido, "grupos": grupos, "hora": datetime.now(HUSO_ARG).strftime("%H:%M")}
+        dudas.append("error inesperado al leer los avisos")
+    return {"leido": leido, "grupos": grupos, "dudas": dudas, "cancelados": set(CANCELADOS_VISTOS),
+            "hora": datetime.now(HUSO_ARG).strftime("%H:%M")}
+
+
+def _dia_hora(d):
+    return f"{DIAS_CORTOS[d.weekday()]} {d:%d/%m %H:%M}"
+
+
+def texto_otra(g2, ahora):
+    """Una linea que describe otra alerta vigente: color, fenomeno, zonas y cuando."""
+    emoji, color = color_alerta(g2["sev"])
+    zonas = texto_zonas(g2["zonas"]) or "Misiones"
+    ini, fin = periodos_en_ventana(g2, ahora)[0]
+    cuando = f"hasta {_dia_hora(fin)}" if ini <= ahora else f"desde {_dia_hora(ini)} hasta {_dia_hora(fin)}"
+    return f"{emoji} Alerta {color} por {escape(g2['evento'].lower())} · {escape(zonas)} · {cuando}"
+
+
+def contexto_alerta(g, grupos, seguimiento, ahora, publicadas_antes=None):
+    """Aclara como se relaciona una alerta con las que ya estaban vigentes.
+
+    Devuelve (encabezado, seccion_de_otras_alertas, registros_reemplazados).
+    """
+    otras = [x for x in grupos if x["grupo"] != g["grupo"] and periodos_en_ventana(x, ahora)]
+    refs = set(g.get("referencias", []))
+    previas = [r for r in (seguimiento or {}).values() if refs & set(r.get("ids", []))]
+    encabezado = ""
+    if previas:
+        r = previas[0]
+        e, c = color_alerta(r.get("sev", ""))
+        _, c2 = color_alerta(g["sev"])
+        fin = _a_local(r.get("fin", ""))
+        hasta = f" (estaba prevista hasta {_dia_hora(fin)})" if fin else ""
+        viejo, nuevo = ORDEN_SEVERIDAD.get(r.get("sev", ""), 0), ORDEN_SEVERIDAD.get(g["sev"], 0)
+        cambio = (f" <b>Sube de alerta {c} a alerta {c2}.</b>" if nuevo > viejo
+                  else f" <b>Baja de alerta {c} a alerta {c2}.</b>" if nuevo < viejo else "")
+        encabezado = (f"🔄 <b>Esta alerta actualiza y reemplaza a una anterior:</b> {e} alerta {c} por "
+                      f"{escape(r.get('evento', '').lower())}{hasta}.{cambio}")
+    elif otras and (publicadas_antes is None or any(x["grupo"] in publicadas_antes for x in otras)):
+        encabezado = "🆕 <b>Alerta nueva:</b> se suma a las que ya están vigentes (abajo). Las anteriores siguen en pie."
+    elif otras:
+        encabezado = "ℹ️ <b>Hay más de una alerta vigente a la vez</b> (abajo)."
+    seccion = ""
+    if otras:
+        seccion = "📌 <b>Otras alertas vigentes ahora:</b>\n" + "\n".join("• " + texto_otra(x, ahora) for x in otras)
+    return encabezado, seccion, previas
 
 
 def mensaje_recordatorio(g, ini, fin, minutos):
@@ -623,10 +698,73 @@ def mensaje_recordatorio(g, ini, fin, minutos):
     return "\n".join(lineas)
 
 
-def mensaje_fin(rec, fin):
-    return (f"✅ <b>Terminó la alerta del SMN por {escape(rec['evento'].lower())}</b>\n"
-            f"Según la vigencia informada, finalizó el {DIAS_CORTOS[fin.weekday()]} {fin:%d/%m} a las {fin:%H:%M}.\n"
-            "Si el SMN emite avisos nuevos, llegarán por este canal.")
+def item_cese(rec, fin, anticipado=False, grupo=""):
+    return {"evento": rec.get("evento", ""), "sev": rec.get("sev", ""), "zonas": rec.get("zonas", ""),
+            "fin": fin.isoformat(), "anticipado": anticipado, "grupo": grupo}
+
+
+def mensaje_cese(items, hora, otras=None):
+    """Mensaje que se publicaria en el canal. 'items' = alertas que terminaron; 'otras' = alertas que siguen vigentes."""
+    filas = []
+    for it in items:
+        emoji, color = color_alerta(it["sev"])
+        donde = f" · {escape(it['zonas'])}" if it["zonas"] else ""
+        filas.append((it, emoji, f"alerta {color} por {escape(it['evento'].lower())}{donde}", _a_local(it["fin"])))
+    if len(filas) == 1:
+        it, emoji, texto, fin = filas[0]
+        if it["anticipado"]:
+            lineas = [f"✅ <b>El SMN dio por terminada la {texto}</b>",
+                      f"Estaba prevista hasta el {DIAS_CORTOS[fin.weekday()]} {fin:%d/%m} a las {fin:%H:%M} (cese anticipado)."]
+        else:
+            lineas = [f"✅ <b>Terminó la {texto}</b>",
+                      f"Según la vigencia informada, finalizó el {DIAS_CORTOS[fin.weekday()]} {fin:%d/%m} a las {fin:%H:%M}."]
+    else:
+        lineas = ["✅ <b>Terminaron las alertas del SMN</b>"]
+        for it, emoji, texto, fin in filas:
+            extra = " · cese anticipado" if it["anticipado"] else ""
+            lineas.append(f"• {emoji} {texto} (hasta {DIAS_CORTOS[fin.weekday()]} {fin:%d/%m %H:%M}){extra}")
+    if otras:
+        lineas.append("\n⚠️ <b>Siguen vigentes:</b>")
+        for g in otras:
+            e, c = color_alerta(g["sev"])
+            hasta = max(f for _, f in g["periodos"])
+            lineas.append(f"{e} {escape(g['evento'])} (alerta {c}) · hasta {DIAS_CORTOS[hasta.weekday()]} {hasta:%d/%m %H:%M}")
+    else:
+        lineas.append(f"El SMN no informa otras alertas vigentes para las próximas {VENTANA_ALERTAS_HORAS} h "
+                      f"(comprobado dos veces, última a las {hora}).")
+    return "\n".join(lineas)
+
+
+def registrar_cese_pendiente(estado, tipo, items, ts):
+    n = estado.get("_ceses_contador", 0) + 1
+    estado["_ceses_contador"] = n
+    estado.setdefault("_ceses", []).append({"n": n, "tipo": tipo, "items": items, "creado": ts})
+    return n
+
+
+def contactos_configurados():
+    ids = set()
+    for x in CONTACTOS_CESES.replace(" ", "").split(","):
+        if x.lstrip("-").isdigit():
+            ids.add(int(x))
+    return ids
+
+
+def avisar_contactos(texto):
+    """Mensaje privado a los contactos de los ceses (los configurados, o los administradores del canal)."""
+    for uid in (contactos_configurados() or admins_del_canal()):
+        try:
+            enviar_telegram(texto, html=True, chat_id=uid)
+        except Exception as e:
+            print(f"Aviso de cese: no se pudo enviar a {uid} ({e}). Tiene que haber iniciado el chat con el bot.")
+
+
+def texto_aviso_cese(n, tipo, mensaje_canal):
+    motivo = ("Terminó el horario de vigencia y comprobé dos veces que no hay otras alertas vigentes."
+              if tipo == "vencimiento" else "El SMN dejó de informar esta alerta antes de su horario de fin.")
+    return ("🔔 <b>Posible cese de alerta · todavía NO publicado en el canal</b>\n"
+            f"{motivo}\n\nAsí quedaría el mensaje en el canal:\n———\n{mensaje_canal}\n———\n"
+            f"Para publicarlo: /publicarcese {n}\nPara descartarlo: /descartarcese {n}\nVer pendientes: /ceses")
 
 
 def periodos_en_ventana(g, ahora, horas=None):
@@ -677,6 +815,8 @@ def reporte_estado(info, estado, publicadas=None):
         lineas.append("⚠️ <b>No pude leer los listados del SMN.</b> Revisá smn.gob.ar/alertas")
     else:
         lineas.append(f"Listados del SMN leídos: {ESTADO_FEEDS['leidos']} de {total} · avisos revisados: {RESUMEN_CAP['archivos']}")
+    if info.get("dudas") and info["leido"]:
+        lineas.append("⚠️ Dudas en esta lectura: " + "; ".join(info["dudas"]) + ". Por eso no se avisaría ningún fin de alerta.")
     grupos = info["grupos"]
     if grupos:
         lineas.append(f"\n<b>Alertas vigentes para Misiones: {len(grupos)}</b>")
@@ -704,6 +844,8 @@ def reporte_estado(info, estado, publicadas=None):
         lineas.append("Si en la web ves una, todavía no está en esos listados o viene en un formato que el bot no reconoce. "
                       "En ese caso podés publicarla vos directamente en el canal.")
     lineas.append(f"\nDescartados: {RESUMEN_CAP['vencidas']} vencidos · {RESUMEN_CAP['otra_zona']} de otras zonas · {RESUMEN_CAP['otros']} de prueba o cancelados")
+    if estado.get("_ceses"):
+        lineas.append(f"🔔 Ceses de alerta pendientes de publicar: {len(estado['_ceses'])} (escribí /ceses)")
     lineas.append(f"Último pronóstico enviado: {estado.get('_pronostico') or 'ninguno registrado'}")
     return "\n".join(lineas)
 
@@ -712,16 +854,24 @@ AYUDA_BOT = ("Hola. Este bot publica en el canal el pronóstico y las alertas of
              "Comandos para administradores del canal:\n"
              "/alertas → te cuenta qué alertas hay y cómo está el clima (no publica nada)\n"
              "/revisar → lo mismo y además publica en el canal todas las alertas que encuentre\n"
-             "/publicar → solo publica en el canal las alertas encontradas (o /publicar 2 para una sola)\n\n"
+             "/publicar → solo publica en el canal las alertas encontradas (o /publicar 2 para una sola)\n"
+             "/ceses → ceses de alerta pendientes de publicar (el bot te avisa antes de publicar un cese)\n"
+             "/publicarcese 1 → publica un cese pendiente · /descartarcese 1 → lo descarta\n\n"
              "La respuesta llega en la próxima revisión automática, en unos minutos.")
 
 
-def publicar_alertas(elegidos, estado, publicadas):
+def publicar_alertas(elegidos, estado, publicadas, info=None):
     """Publica avisos en el canal (con sonido) sin importar la ventana de 12 h ni lo que ya se publico solo."""
     ts_pub = time.time()
+    ahora = datetime.now(UTC)
     publicadas = dict(publicadas or {})
     for g in elegidos:
-        enviar_telegram(g["mensaje"], html=True)
+        texto = g["mensaje"]
+        if info:
+            _, seccion_otras, _ = contexto_alerta(g, info["grupos"], {}, ahora)
+            if seccion_otras:
+                texto += "\n\n" + seccion_otras
+        enviar_telegram(texto, html=True)
         for i, _ in g["periodos"]:                  # la revision automatica no repite estos tramos
             estado[clave_tramo(g, i)] = ts_pub
         publicadas[g["grupo"]] = "publicada"
@@ -741,7 +891,81 @@ def enviar_clima_privado(destino, info):
         enviar_telegram(mensaje, html=True, chat_id=destino)
 
 
-def procesar_comandos(estado, info, publicadas=None):
+def gestionar_ceses(comando, texto, destino, estado, info, seguimiento):
+    """/ceses, /publicarcese y /descartarcese."""
+    ahora = datetime.now(UTC)
+    pendientes = estado.get("_ceses", [])
+    args = texto.split()[1:]
+    if comando == "/ceses":
+        lineas = ["🔔 <b>Ceses de alerta</b>"]
+        if pendientes:
+            lineas.append(f"\n<b>Pendientes de publicar: {len(pendientes)}</b>")
+            for c in pendientes:
+                hace = (ahora.timestamp() - c["creado"]) / 60
+                tipo = "Fin por horario" if c["tipo"] == "vencimiento" else "Cese anticipado (posible)"
+                detalle = "; ".join(f"{color_alerta(it['sev'])[0]} {escape(it['evento'])}" for it in c["items"])
+                lineas.append(f"{c['n']}. {tipo} · {detalle} · hace {texto_faltan(hace)}\n   /publicarcese {c['n']} · /descartarcese {c['n']}")
+        else:
+            lineas.append("\nNo hay ceses pendientes de publicar.")
+        observadas = [r for r in (seguimiento or {}).values() if r.get("ausente_desde") and not r.get("fin_avisado")]
+        if observadas:
+            lineas.append("\n<b>En observación (todavía sin confirmar):</b>")
+            for r in observadas:
+                emoji, _ = color_alerta(r.get("sev", ""))
+                fin = _a_local(r.get("fin", ""))
+                prevista = f", prevista hasta {DIAS_CORTOS[fin.weekday()]} {fin:%d/%m %H:%M}" if fin else ""
+                lineas.append(f"• {emoji} {escape(r.get('evento', ''))}: dejó de aparecer en los listados hace "
+                              f"{texto_faltan((ahora.timestamp() - r['ausente_desde']) / 60)}{prevista}")
+        enviar_telegram("\n".join(lineas), html=True, chat_id=destino)
+        return
+
+    if not pendientes:
+        enviar_telegram("No hay ceses pendientes.", chat_id=destino)
+        return
+    numeros = [int(a) for a in args if a.isdigit()]
+    if numeros:
+        elegidos = [c for c in pendientes if c["n"] in numeros]
+        if not elegidos:
+            enviar_telegram(f"No existe el cese {', '.join(map(str, numeros))}. Escribí /ceses para ver los pendientes.", chat_id=destino)
+            return
+    elif "todos" in args or "todas" in args or len(pendientes) == 1:
+        elegidos = list(pendientes)
+    else:
+        enviar_telegram("Hay varios ceses pendientes: indicá el número (por ejemplo /publicarcese 2) o escribí /publicarcese todos.",
+                        chat_id=destino)
+        return
+
+    if comando == "/descartarcese":
+        for c in elegidos:
+            pendientes.remove(c)
+        enviar_telegram(f"🗑️ Descarté {len(elegidos)} cese(s) sin publicarlos.", chat_id=destino)
+        return
+
+    # /publicarcese: se vuelve a mirar el estado actual antes de publicar
+    igual = "igual" in args
+    relev = [g for g in info["grupos"] if periodos_en_ventana(g, ahora)]
+    presentes = {g["grupo"] for g in info["grupos"]}
+    publicados = []
+    for c in elegidos:
+        problemas = []
+        if not info["leido"] or info.get("dudas"):
+            problemas.append("ahora no pude leer bien los listados del SMN")
+        if c["tipo"] == "vencimiento" and relev:
+            problemas.append("ahora hay alertas vigentes: " + ", ".join(g["evento"] for g in relev))
+        if c["tipo"] == "anticipado" and any(it.get("grupo") in presentes for it in c["items"]):
+            problemas.append("la alerta volvió a aparecer en los listados del SMN")
+        if problemas and not igual:
+            enviar_telegram(f"⚠️ No publiqué el cese {c['n']}: " + "; ".join(problemas) +
+                            f".\nSi querés publicarlo igual: /publicarcese {c['n']} igual", chat_id=destino)
+            continue
+        enviar_telegram(mensaje_cese(c["items"], info["hora"], relev or None), html=True, silencioso=True)   # al canal
+        pendientes.remove(c)
+        publicados.append(c["n"])
+    if publicados:
+        enviar_telegram(f"✅ Publiqué en el canal el cese {', '.join(map(str, publicados))}.", chat_id=destino)
+
+
+def procesar_comandos(estado, info, publicadas=None, seguimiento=None):
     """Atiende /alertas, /revisar y /publicar de los administradores. No debe romper nunca la revision de alertas."""
     try:
         r = api_telegram("getUpdates", {"offset": estado.get("_update_offset", 0), "timeout": 0,
@@ -760,15 +984,18 @@ def procesar_comandos(estado, info, publicadas=None):
         comando = texto.split()[0].split("@")[0]
         destino, usuario = chat["id"], (m.get("from") or {}).get("id")
         try:
-            if comando not in ("/alertas", "/estado", "/revisar", "/publicar"):
+            if comando not in ("/alertas", "/estado", "/revisar", "/publicar", "/ceses", "/publicarcese", "/descartarcese"):
                 enviar_telegram(AYUDA_BOT, chat_id=destino)
                 continue
             if admins is None:
-                admins = admins_del_canal()
+                admins = admins_del_canal() | contactos_configurados()
             if usuario not in admins:
                 enviar_telegram("Este comando es solo para administradores del canal.", chat_id=destino)
                 continue
 
+            if comando in ("/ceses", "/publicarcese", "/descartarcese"):
+                gestionar_ceses(comando, texto, destino, estado, info, seguimiento)
+                continue
             grupos = info["grupos"]
             if comando in ("/alertas", "/estado", "/revisar"):
                 aviso = None
@@ -779,7 +1006,7 @@ def procesar_comandos(estado, info, publicadas=None):
                     elif not grupos:
                         aviso = "No había alertas vigentes para Misiones: no publiqué nada en el canal."
                     else:
-                        publicadas = publicar_alertas(grupos, estado, publicadas)
+                        publicadas = publicar_alertas(grupos, estado, publicadas, info)
                         aviso = f"✅ Publiqué en el canal {len(grupos)} alerta(s): " + ", ".join(g["evento"] for g in grupos) + "."
                 if aviso:
                     enviar_telegram(aviso, chat_id=destino)
@@ -802,7 +1029,7 @@ def procesar_comandos(estado, info, publicadas=None):
                         enviar_telegram(f"No existe la alerta {n}. Hay {len(grupos)} (escribí /alertas para verlas).", chat_id=destino)
                         continue
                     elegidos = [grupos[n - 1]]
-                publicadas = publicar_alertas(elegidos, estado, publicadas)
+                publicadas = publicar_alertas(elegidos, estado, publicadas, info)
                 enviar_telegram(f"✅ Publiqué en el canal {len(elegidos)} alerta(s): " + ", ".join(g["evento"] for g in elegidos) + ".",
                                 chat_id=destino)
                 print(f"Comandos: {usuario} publico {len(elegidos)} alerta(s) en el canal.")
@@ -841,6 +1068,9 @@ def revisar_alertas():
 
     nuevas, con_sonido, silenciosos = [], [], []
     publicadas = {}             # situacion de cada aviso: publicada / parcial / fuera (empieza despues de la ventana)
+    # avisos que ya estaban publicados en el canal antes de esta revision
+    publicadas_antes = {g["grupo"] for g in grupos
+                        if any(k.startswith(f"tramo:{h}:") for h in [g["grupo"]] + g.get("hashes_antiguos", []) for k in estado)}
     limite = ahora + timedelta(hours=VENTANA_ALERTAS_HORAS)
     for g in grupos:
         # Solo se publican los tramos activos o que empiezan dentro de las proximas VENTANA_ALERTAS_HORAS horas.
@@ -863,10 +1093,17 @@ def revisar_alertas():
             pendientes = [(i, f) for i, f in ventana if not tramo_publicado(i)]
             if pendientes:
                 texto = mensaje_alerta(g["datos"], [texto_periodo(i, f) for i, f in ventana], g["zonas"])
+                encabezado_ctx, seccion_otras, previas = contexto_alerta(g, grupos, seguimiento, ahora, publicadas_antes)
                 if ya_algun_tramo:
                     texto = ("🔄 <b>Aviso actualizado:</b> un nuevo tramo horario de esta alerta entra en las próximas "
                              f"{VENTANA_ALERTAS_HORAS} h.\n\n" + texto)
-                nuevas.append(texto)
+                elif encabezado_ctx:
+                    texto = encabezado_ctx + "\n\n" + texto
+                if seccion_otras:
+                    texto += "\n\n" + seccion_otras
+                for r in previas:
+                    r["fin_avisado"] = True            # la alerta anterior quedo reemplazada: no se avisa su fin por separado
+                nuevas.append((-ORDEN_SEVERIDAD.get(g["sev"], 0), g["orden"], texto))
                 recien_publicada = True
                 for i, _ in pendientes:
                     estado[clave_tramo(g, i)] = ts
@@ -882,6 +1119,10 @@ def revisar_alertas():
         rec["evento"] = g["evento"]
         rec["fin"] = max((f for _, f in g["periodos"]), default=None).isoformat() if g["periodos"] else ""
         rec["fin_avisado"] = False
+        rec["sev"] = g["sev"]
+        rec["zonas"] = texto_zonas(g["zonas"])
+        rec["ids"] = sorted(set(rec.get("ids", [])) | set(g["ids"]))
+        rec.pop("ausente_desde", None)             # esta presente en los listados
         for ini, fin in g["periodos"]:
             minutos = (ini - ahora).total_seconds() / 60
             if 0 < minutos <= RECORDATORIO_MINUTOS and ini.isoformat() not in rec["recordados"]:
@@ -891,29 +1132,106 @@ def revisar_alertas():
 
     # Alertas que ya terminaron segun su vigencia (solo si pude leer los listados del SMN)
     vigentes = {g["grupo"] for g in grupos}
+    relevantes = [g for g in grupos if periodos_en_ventana(g, ahora)]    # activas ahora o en las proximas horas
+    avisos_privados = []                       # posibles ceses: primero se avisa a los contactos, antes de publicar nada
+    estado["_ceses"] = [c for c in estado.get("_ceses", []) if ts - c["creado"] < VENCER_CESE_PENDIENTE_HORAS * 3600]
+
+    def cese_confirmado(tipo, items, hora, otras=None):
+        """Con aprobacion (APROBAR_CESES) el cese queda pendiente y se avisa a los contactos; sin ella, se publica."""
+        mensaje = mensaje_cese(items, hora, otras)
+        if APROBAR_CESES:
+            n = registrar_cese_pendiente(estado, tipo, items, ts)
+            avisos_privados.append(texto_aviso_cese(n, tipo, mensaje))
+        else:
+            silenciosos.append(mensaje)
+
+    terminadas = []                                                       # vencidas y todavia sin avisar
     for clave, rec in list(seguimiento.items()):
         fin = _a_local(rec.get("fin", ""))
         if clave in vigentes or fin is None:
             continue
         if fin < ahora:
-            if info["leido"] and not rec.get("fin_avisado"):
-                silenciosos.append(mensaje_fin(rec, fin))
-                rec["fin_avisado"] = True
+            if not rec.get("fin_avisado"):
+                terminadas.append((rec, fin))
             if ahora - fin > timedelta(days=2):
                 del seguimiento[clave]
 
+    # El fin se avisa solo con certeza: ninguna alerta activa ni por empezar en las proximas horas, sin dudas
+    # en la lectura, pasada la espera, y confirmado por dos comprobaciones separadas en el tiempo.
+    despejado = (info["leido"] and not info.get("dudas") and not relevantes
+                 and all(ahora >= f + timedelta(minutes=ESPERA_FIN_MINUTOS) for _, f in terminadas))
+    if terminadas and despejado:
+        primera = estado.get("_fin_primera_comprobacion")
+        if primera is None:
+            estado["_fin_primera_comprobacion"] = ahora.timestamp()       # primera comprobacion; falta la segunda
+        elif ahora.timestamp() - primera >= CONFIRMACION_FIN_MINUTOS * 60:
+            info2 = consultar_alertas()                                   # segunda comprobacion, con una lectura nueva
+            sigue_despejado = (info2["leido"] and not info2.get("dudas")
+                               and not [g for g in info2["grupos"] if periodos_en_ventana(g, ahora)])
+            estado.pop("_fin_primera_comprobacion", None)
+            if sigue_despejado:
+                cese_confirmado("vencimiento", [item_cese(r, f) for r, f in terminadas], info2["hora"])
+                for rec, _ in terminadas:
+                    rec["fin_avisado"] = True
+            else:
+                print("Fin de alerta: la segunda comprobacion dejo dudas o encontro alertas; no se avisa.")
+    else:
+        estado.pop("_fin_primera_comprobacion", None)                     # algo cambio: se reinicia la confirmacion
+        if terminadas:
+            print("Fin de alerta pendiente: todavia hay alertas vigentes, dudas o falta esperar; no se avisa.")
+
+    # Cese anticipado: una alerta ya publicada, que deberia seguir vigente, dejo de aparecer en los listados
+    # (o el SMN la cancelo de forma explicita). Solo se detecta con lectura sin dudas y se confirma con una lectura nueva.
+    seguros = info["leido"] and not info.get("dudas")
+    cancelados = info.get("cancelados", set())
+    por_confirmar = []
+    for clave, rec in list(seguimiento.items()):
+        fin = _a_local(rec.get("fin", ""))
+        if clave in vigentes or fin is None or fin <= ahora or rec.get("fin_avisado") or not seguros:
+            continue
+        evento = rec.get("evento", "").strip().lower()
+        cancelada = any(i in cancelados for i in rec.get("ids", []))
+        if not cancelada and any(g["evento"].strip().lower() == evento for g in relevantes):
+            rec.pop("ausente_desde", None)         # probablemente la reemplazo otra alerta del mismo fenomeno
+            continue
+        desde = rec.get("ausente_desde")
+        if cancelada:
+            por_confirmar.append((clave, rec, fin))
+        elif desde is None:
+            rec["ausente_desde"] = ahora.timestamp()                      # en observacion
+        elif ahora.timestamp() - desde >= CONFIRMACION_FIN_MINUTOS * 60:
+            por_confirmar.append((clave, rec, fin))
+    if por_confirmar:
+        info2 = consultar_alertas()                                       # lectura nueva para confirmar
+        presentes2 = {g["grupo"] for g in info2["grupos"]}
+        seguros2 = info2["leido"] and not info2.get("dudas")
+        otras2 = [g for g in info2["grupos"] if periodos_en_ventana(g, ahora)]
+        for clave, rec, fin in por_confirmar:
+            if seguros2 and clave not in presentes2:
+                cese_confirmado("anticipado", [item_cese(rec, fin, True, clave)], info2["hora"], otras2)
+                rec["fin_avisado"] = True
+            rec.pop("ausente_desde", None)
+
+    nuevas = [t for _, _, t in sorted(nuevas, key=lambda x: (x[0], x[1]))]      # la mas grave primero
     for texto in nuevas + con_sonido:             # alertas y recordatorios: suenan
         enviar_telegram(texto, html=True)
-    for texto in silenciosos:                      # fin de alerta: llega en silencio
+    for texto in silenciosos:                      # fin de alerta (si no se pide aprobacion): llega en silencio
         enviar_telegram(texto, html=True, silencioso=True)
+    for texto in avisos_privados:                  # posibles ceses: solo a los contactos, no al canal
+        try:
+            avisar_contactos(texto)
+        except Exception as e:
+            print(f"Aviso de cese: error inesperado ({e})")
     enviados = len(nuevas) + len(con_sonido) + len(silenciosos)
     print(f"Enviados {enviados} mensajes ({len(nuevas)} alertas, {len(con_sonido)} recordatorios, {len(silenciosos)} fines)." if enviados else "Sin novedades en las alertas.")
+    if avisos_privados:
+        print(f"Posibles ceses avisados a los contactos (sin publicar en el canal): {len(avisos_privados)}")
     esperando = [g["evento"] for g in grupos if publicadas.get(g["grupo"]) == "fuera"]
     if esperando:
         print(f"Alertas que empiezan en mas de {VENTANA_ALERTAS_HORAS} h (esperando para publicarse): {', '.join(esperando)}")
 
     try:
-        procesar_comandos(estado, info, publicadas)    # despues de lo automatico, para que el informe sea exacto
+        procesar_comandos(estado, info, publicadas, seguimiento)    # despues de lo automatico, para que el informe sea exacto
     except Exception as e:
         print(f"Comandos: error inesperado ({e})")
 
