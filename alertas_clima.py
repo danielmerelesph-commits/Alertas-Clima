@@ -24,6 +24,7 @@ Comandos (los administradores del canal le escriben al bot en un chat privado):
     /ceses                  muestra los ceses de alerta pendientes de publicar y los que estan en observacion
     /publicarcese 1         publica en el canal un cese pendiente (o /publicarcese todos)
     /descartarcese 1        descarta un cese pendiente sin publicarlo
+    /simulacro              manda al canal un aviso de PRUEBA con sonido (pide confirmacion) para comprobar las notificaciones
 Se atienden en la siguiente revision automatica de alertas.
 
 El pronostico necesita:  pip install netCDF4 numpy
@@ -100,6 +101,9 @@ ORDEN_SEVERIDAD = {"Minor": 1, "Moderate": 2, "Severe": 3, "Extreme": 4}
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+# Monitor externo (por ejemplo healthchecks.io): si el bot deja de avisar que funciona, el monitor te avisa a vos.
+MONITOR_ALERTAS = os.environ.get("HEALTHCHECK_ALERTAS", "")
+MONITOR_PRONOSTICO = os.environ.get("HEALTHCHECK_PRONOSTICO", "")
 
 NS = {"cap": "urn:oasis:names:tc:emergency:cap:1.2"}
 CABECERAS = {"User-Agent": "Mozilla/5.0 (alertas-clima-guardavidas)"}
@@ -781,6 +785,43 @@ def huella_grupo(g):
     return "smnmsg:" + hashlib.sha1(g["mensaje"].encode("utf-8")).hexdigest()[:16]
 
 
+def ping_monitor(url, ok=True):
+    """Avisa a un monitor externo que el bot sigue funcionando (ok) o que algo fallo (no ok). Es opcional."""
+    if not url or not url.startswith("https://"):
+        return
+    destino = url.rstrip("/") + ("" if ok else "/fail")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(destino, headers=CABECERAS), timeout=10) as r:
+            r.read()
+    except Exception as e:
+        print(f"Monitor: no pude avisar ({type(e).__name__}: {e})")
+
+
+def mensaje_simulacro():
+    """Aviso de PRUEBA para comprobar que las notificaciones suenan. Debe ser imposible confundirlo con uno real."""
+    ahora = datetime.now(HUSO_ARG)
+    return (
+        "🧪🧪 <b>SIMULACRO · ESTO ES UNA PRUEBA</b> 🧪🧪\n"
+        "<b>No hay ninguna alerta real.</b> Este mensaje sirve para comprobar que las notificaciones suenan en tu celular.\n"
+        f"Enviado el {DIAS_CORTOS[ahora.weekday()]} {ahora:%d/%m} a las {ahora:%H:%M}.\n\n"
+        "Así se ve una alerta (todo lo que sigue es un ejemplo):\n\n"
+        "⚡🟡 <b>ALERTA AMARILLA DEL SMN: TORMENTAS</b> (ejemplo)\n"
+        "📍 <b>Zonas afectadas:</b> 🟡 toda Misiones\n"
+        "🕐 <b>Cuándo:</b> hoy, de 18:00 a 23:59\n\n"
+        "⚠️ <b>Por qué:</b>\n"
+        "⚡ Tormentas con actividad eléctrica\n"
+        "💨 Ráfagas de hasta 70 km/h\n\n"
+        "✅ <b>Recomendaciones del SMN:</b>\n"
+        "1. Evitá salir.\n"
+        "2. Buscá refugio en un lugar cerrado.\n\n"
+        "🔔 <b>¿Te sonó este mensaje?</b> Si NO sonó, revisá:\n"
+        "• Que el canal no esté silenciado (tocá el nombre del canal y revisá Notificaciones).\n"
+        "• Que Telegram tenga permiso para notificar y no esté limitado por el ahorro de batería.\n"
+        "• Que el celular no esté en modo \"No molestar\".\n"
+        "El pronóstico de las 8 llega sin sonido a propósito: solo las alertas suenan."
+    )
+
+
 def api_telegram(metodo, parametros=None):
     url = f"https://api.telegram.org/bot{TOKEN}/{metodo}"
     datos = urllib.parse.urlencode(parametros or {}).encode()
@@ -846,6 +887,8 @@ def reporte_estado(info, estado, publicadas=None):
     lineas.append(f"\nDescartados: {RESUMEN_CAP['vencidas']} vencidos · {RESUMEN_CAP['otra_zona']} de otras zonas · {RESUMEN_CAP['otros']} de prueba o cancelados")
     if estado.get("_ceses"):
         lineas.append(f"🔔 Ceses de alerta pendientes de publicar: {len(estado['_ceses'])} (escribí /ceses)")
+    monitor = "✅ configurado" if MONITOR_ALERTAS else "⚠️ sin configurar (si el bot se cae, nadie se entera)"
+    lineas.append(f"Monitor externo: {monitor}")
     lineas.append(f"Último pronóstico enviado: {estado.get('_pronostico') or 'ninguno registrado'}")
     return "\n".join(lineas)
 
@@ -856,7 +899,8 @@ AYUDA_BOT = ("Hola. Este bot publica en el canal el pronóstico y las alertas of
              "/revisar → lo mismo y además publica en el canal todas las alertas que encuentre\n"
              "/publicar → solo publica en el canal las alertas encontradas (o /publicar 2 para una sola)\n"
              "/ceses → ceses de alerta pendientes de publicar (el bot te avisa antes de publicar un cese)\n"
-             "/publicarcese 1 → publica un cese pendiente · /descartarcese 1 → lo descarta\n\n"
+             "/publicarcese 1 → publica un cese pendiente · /descartarcese 1 → lo descarta\n"
+             "/simulacro → manda al canal un aviso de PRUEBA con sonido (pide confirmación)\n\n"
              "La respuesta llega en la próxima revisión automática, en unos minutos.")
 
 
@@ -984,7 +1028,7 @@ def procesar_comandos(estado, info, publicadas=None, seguimiento=None):
         comando = texto.split()[0].split("@")[0]
         destino, usuario = chat["id"], (m.get("from") or {}).get("id")
         try:
-            if comando not in ("/alertas", "/estado", "/revisar", "/publicar", "/ceses", "/publicarcese", "/descartarcese"):
+            if comando not in ("/alertas", "/estado", "/revisar", "/publicar", "/ceses", "/publicarcese", "/descartarcese", "/simulacro"):
                 enviar_telegram(AYUDA_BOT, chat_id=destino)
                 continue
             if admins is None:
@@ -993,6 +1037,17 @@ def procesar_comandos(estado, info, publicadas=None, seguimiento=None):
                 enviar_telegram("Este comando es solo para administradores del canal.", chat_id=destino)
                 continue
 
+            if comando == "/simulacro":
+                if "confirmar" in texto.split()[1:]:
+                    enviar_telegram(mensaje_simulacro(), html=True)       # al canal, con sonido
+                    enviar_telegram("🧪 Mandé el simulacro al canal, con sonido. Pedile a los guardavidas que confirmen si les sonó.",
+                                    chat_id=destino)
+                    print(f"Comandos: {usuario} envio un simulacro al canal.")
+                else:
+                    enviar_telegram("🧪 Esto manda al canal un aviso de PRUEBA, con sonido, a todas las personas que lo reciben. "
+                                    "Está marcado de forma clara como simulacro.\nPara confirmar, escribí: /simulacro confirmar",
+                                    chat_id=destino)
+                continue
             if comando in ("/ceses", "/publicarcese", "/descartarcese"):
                 gestionar_ceses(comando, texto, destino, estado, info, seguimiento)
                 continue
@@ -1237,6 +1292,7 @@ def revisar_alertas():
 
     estado["_alertas"] = seguimiento
     guardar_estado(estado)
+    return bool(info["leido"])
 
 
 # ======================= Pronostico (modelo WRF del SMN) =======================
@@ -1635,6 +1691,7 @@ def pronostico_diario(actualizacion=False, forzar=False):
     estado = cargar_estado()
     if not forzar and estado.get(marca) == hoy:
         print("Pronostico: ya se envio hoy, no se repite.")
+        ping_monitor(MONITOR_PRONOSTICO, True)
         return
 
     alertas = consultar_alertas()
@@ -1642,6 +1699,7 @@ def pronostico_diario(actualizacion=False, forzar=False):
         mensajes = calcular_pronostico(actualizacion, alertas)
     except Exception as e:
         print(f"Pronostico: {type(e).__name__}: {e}")
+        ping_monitor(MONITOR_PRONOSTICO, False)
         sys.exit(1)
 
     for k, mensaje in enumerate(mensajes):
@@ -1653,6 +1711,7 @@ def pronostico_diario(actualizacion=False, forzar=False):
     estado = cargar_estado()          # se vuelve a leer por si cambio mientras se armaba el mensaje
     estado[marca] = hoy
     guardar_estado(estado)
+    ping_monitor(MONITOR_PRONOSTICO, True)
 
 
 # ======================= Diagnostico =======================
@@ -1732,7 +1791,12 @@ def main():
     elif "--pronostico" in sys.argv:
         pronostico_diario("--actualizacion" in sys.argv, "--forzar" in sys.argv)
     else:
-        revisar_alertas()
+        try:
+            ok = revisar_alertas()
+        except Exception:
+            ping_monitor(MONITOR_ALERTAS, False)
+            raise
+        ping_monitor(MONITOR_ALERTAS, ok)
 
 
 if __name__ == "__main__":
