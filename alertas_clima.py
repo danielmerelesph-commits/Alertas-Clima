@@ -85,11 +85,16 @@ VARIABLES = ("T2", "HR2", "magViento10", "dirViento10", "PP")
 BLOQUES = (("Mañana", 6, 12), ("Tarde", 12, 19), ("Noche", 19, 24))  # horas locales
 UMBRAL_VIENTO_FUERTE_KMH = 30      # se marca "viento fuerte" si el modelo prevé viento medio >= a esto
 UMBRAL_LLUVIA_INTENSA_MMH = 10     # se marca "lluvia intensa" si el modelo prevé >= a esto en una hora
+UMBRAL_LLUVIA_NOTABLE_MM = 1.0     # el pronóstico solo menciona lluvias de al menos estos milimetros en el dia
+# Linea fija opcional para las alertas por tormenta (NO viene del SMN: tiene que salir del protocolo de los
+# guardavidas). Vacia = no se muestra. Ejemplo: "Con tormenta eléctrica: fuera del agua."
+LINEA_SEGURIDAD_TORMENTA = ""
 RECORDATORIO_MINUTOS = 120         # se avisa que una alerta empieza cuando faltan hasta ~2 horas
 VENTANA_ALERTAS_HORAS = 12         # solo se publican alertas activas o que empiezan dentro de estas horas
 ESPERA_FIN_MINUTOS = 30            # el aviso de fin espera este tiempo, por si el SMN publica una alerta que continua
 CONFIRMACION_FIN_MINUTOS = 10      # el fin se confirma con dos revisiones separadas por al menos este tiempo
-APROBAR_CESES = True               # True: un cese de alerta va primero a tu contacto y solo se publica si lo pedis
+AVISAR_CESES = False               # False: no se avisan ceses ni fines de alerta (se quito de los mensajes)
+APROBAR_CESES = True               # (solo si AVISAR_CESES = True) el cese va primero a tu contacto y solo se publica si lo pedis
 VENCER_CESE_PENDIENTE_HORAS = 48   # un cese pendiente que nadie responde se descarta pasado este tiempo
 # Ids de Telegram a los que se avisa de un posible cese (separados por coma). Vacio = administradores del canal.
 CONTACTOS_CESES = os.environ.get("TELEGRAM_CONTACTOS_CESES", "")
@@ -127,6 +132,7 @@ def enviar_telegram(texto, html=False, silencioso=False, chat_id=None):
         campos["parse_mode"] = "HTML"      # negritas
     if silencioso:
         campos["disable_notification"] = "true"   # llega sin sonido (pronostico de rutina)
+    campos["disable_web_page_preview"] = "true"   # el enlace se puede tocar, pero no agranda el mensaje con una tarjeta
     datos = urllib.parse.urlencode(campos).encode()
     with urllib.request.urlopen(url, data=datos, timeout=20) as r:
         r.read()
@@ -245,13 +251,19 @@ def zonas_en_poligono(puntos):
 
 
 def texto_zonas(zonas):
-    """Lista de zonas alcanzadas (cada zona es el area que rodea a un punto del pronostico)."""
+    """Localidades alcanzadas (cada una representa la zona que la rodea): 'A, B · parcial: C, D' o 'toda Misiones'."""
     if not zonas:
         return ""
     if all(zonas.get(n, 0) >= 0.5 for n, _, _ in PUNTOS):
         return "toda Misiones"
-    partes = [n if zonas[n] >= 0.5 else f"{n} (parcial)" for n, _, _ in PUNTOS if n in zonas]
-    return ", ".join(partes)
+    completas = [n for n, _, _ in PUNTOS if zonas.get(n, 0) >= 0.5]
+    parciales = [n for n, _, _ in PUNTOS if n in zonas and zonas[n] < 0.5]
+    partes = []
+    if completas:
+        partes.append(", ".join(completas))
+    if parciales:
+        partes.append("parcial: " + ", ".join(parciales))
+    return " · ".join(partes)
 
 
 URGENCIA = {"Immediate": "inmediata", "Expected": "esperada", "Future": "futura", "Past": "pasada"}
@@ -393,12 +405,22 @@ def consolidar_vigencias(intervalos):
     return unidos
 
 
+def _dia_rel(d, hoy):
+    delta = (d.date() - hoy).days
+    if delta == 0:
+        return "Hoy"
+    if delta == 1:
+        return "Mañana"
+    return f"{DIAS_CORTOS[d.weekday()]} {d:%d/%m}"
+
+
 def texto_periodo(ini, fin):
-    """'Dom 13/12 21:00 → Lun 14/12 20:59' (si es el mismo dia, 'Dom 13/12 09:00 → 14:59')."""
-    primero = f"{DIAS_CORTOS[ini.weekday()]} {ini:%d/%m} {ini:%H:%M}"
+    """'Hoy 09:21 → 14:59', 'Mañana 21:00 → Mar 15/12 14:59'."""
+    hoy = datetime.now(HUSO_ARG).date()
+    primero = f"{_dia_rel(ini, hoy)} {ini:%H:%M}"
     if ini.date() == fin.date():
         return f"{primero} → {fin:%H:%M}"
-    return f"{primero} → {DIAS_CORTOS[fin.weekday()]} {fin:%d/%m} {fin:%H:%M}"
+    return f"{primero} → {_dia_rel(fin, hoy)} {fin:%H:%M}"
 
 
 def separar_numeradas(texto):
@@ -449,8 +471,9 @@ def icono_evento(evento):
 
 
 def claves_alerta(a):
-    """Lo mas importante del aviso, tomado del texto oficial: tormentas electricas, viento y lluvia."""
+    """Lo mas importante del aviso, tomado del texto oficial: actividad electrica, viento y lluvia."""
     texto = f"{a['evento']} {a['descripcion']}".lower()
+    es_tormenta = "tormenta" in a["evento"].lower()
     lineas = []
     if "tormenta" in texto:
         extras = []
@@ -458,16 +481,20 @@ def claves_alerta(a):
             extras.append("actividad eléctrica")
         if "granizo" in texto:
             extras.append("granizo")
-        lineas.append("⚡ Tormentas" + (" con " + " y ".join(extras) if extras else ""))
+        if es_tormenta:
+            if extras:                       # el encabezado ya dice "tormentas"
+                lineas.append("⚡ " + " y ".join(extras).capitalize())
+        else:
+            lineas.append("⚡ Tormentas" + (" con " + " y ".join(extras) if extras else ""))
     m = re.search(r"ráfagas?([^.]{0,50}?)(\d{2,3})\s*km/h", texto)
     if m:
-        modo = "más de" if re.search(r"superar|más de|mayor", m.group(1)) else "de hasta"
+        modo = "de más de" if re.search(r"superar|más de|mayor", m.group(1)) else "de hasta"
         lineas.append(f"💨 Ráfagas {modo} {m.group(2)} km/h")
     elif "viento" in a["evento"].lower():
         lineas.append("💨 Viento fuerte")
     m = re.search(r"entre\s+(\d{1,3})\s+y\s+(\d{1,3})\s*(?:mm|milímetros)", texto)
     if m:
-        lineas.append(f"🌧️ Lluvia acumulada: {m.group(1)} a {m.group(2)} mm")
+        lineas.append(f"🌧️ Lluvia {m.group(1)} a {m.group(2)} mm")
     return lineas
 
 
@@ -480,44 +507,40 @@ def texto_faltan(minutos):
 
 
 def mensaje_alerta(a, periodos, zonas):
-    """Texto (HTML) de una alerta: color, zonas, cuando, por que y recomendaciones."""
+    """Texto (HTML) de una alerta, en formato practico: nivel, donde, cuando, lo clave y que hacer."""
     emoji, color = color_alerta(a["sev_raw"])
-    encabezado = [f"{icono_evento(a['evento'])}{emoji} <b>ALERTA {color.upper()} DEL SMN: {escape(a['evento'].upper())}</b>"]
-    if a["titulo"] and a["titulo"].strip().lower() != a["evento"].strip().lower():
-        encabezado.append(escape(a["titulo"]))
+    cabecera = [f"{icono_evento(a['evento'])}{emoji} <b>ALERTA {color.upper()} · {escape(a['evento'].upper())}</b>"]
     if zonas:
-        encabezado.append(f"📍 <b>Zonas afectadas:</b> {emoji} {escape(texto_zonas(zonas))}")
-    detalle = []
-    if a["certeza"]:
-        detalle.append(f"Certeza: {a['certeza']}")
-    if a["urgencia"]:
-        detalle.append(f"Urgencia: {a['urgencia']}")
-    if detalle:
-        encabezado.append(" · ".join(detalle))
+        cabecera.append(f"📍 {escape(texto_zonas(zonas))}")
     if len(periodos) == 1:
-        encabezado.append(f"🕐 <b>Cuándo:</b> {periodos[0]}")
+        cabecera.append(f"🕐 {periodos[0]}")
     elif periodos:
-        encabezado.append("🕐 <b>Cuándo:</b>")
-        encabezado += [f"• {p}" for p in periodos]
-    secciones = ["\n".join(encabezado)]
+        cabecera.append("🕐 Cuándo:")
+        cabecera += [f"• {p}" for p in periodos]
+    if a["urgencia"] == "inmediata":
+        cabecera.append("⏱️ <b>Inmediata</b>")
+    claves = claves_alerta(a)
+    cabecera += [escape(c) for c in claves]
+    if not claves and a["descripcion"]:           # tipos de aviso sin datos claros: un resumen corto del texto oficial
+        resumen = " ".join(a["descripcion"].split())
+        cabecera.append("<i>" + escape(resumen[:260] + ("…" if len(resumen) > 260 else "")) + "</i>")
+    if LINEA_SEGURIDAD_TORMENTA and "tormenta" in a["evento"].lower():
+        cabecera.append(f"🛟 {escape(LINEA_SEGURIDAD_TORMENTA)}")
+    secciones = ["\n".join(cabecera)]
 
-    por_que = [escape(c) for c in claves_alerta(a)]
-    if a["descripcion"]:
-        por_que.append("<i>" + escape(" ".join(a["descripcion"].split())[:700]) + "</i>")
-    if por_que:
-        secciones.append("⚠️ <b>Por qué:</b>\n" + "\n".join(por_que))
-
-    if a["instruccion"]:
+    # Recomendaciones completas solo en alertas naranja y roja (o de nivel desconocido, por precaucion).
+    # En las amarillas (y leves) solo se remite al enlace oficial.
+    completas = a["sev_raw"] not in ("Minor", "Moderate")
+    if a["instruccion"] and completas:
         pasos = separar_numeradas(a["instruccion"][:1200])
         if pasos:
             previo, lista = pasos
             lineas = ([escape(previo)] if previo else []) + [f"{n}. {escape(p)}" for n, p in enumerate(lista, 1)]
         else:
             lineas = [escape(o) for o in oraciones(a["instruccion"][:1200])]
-        secciones.append("✅ <b>Recomendaciones del SMN:</b>\n" + "\n".join(lineas))
-
-    enlace = a["web"] if a["web"].startswith("http") else URL_ALERTAS_SMN
-    secciones.append(f"Más info: {escape(enlace)}")
+        secciones.append("✅ <b>Qué hacer (SMN)</b>\n" + "\n".join(lineas) + f"\n🔗 Aviso oficial: {URL_ALERTAS_SMN}")
+    else:
+        secciones.append(f"✅ <b>Qué hacer (SMN):</b>\n🔗 {URL_ALERTAS_SMN}")
     return "\n\n".join(secciones)
 
 
@@ -698,7 +721,7 @@ def mensaje_recordatorio(g, ini, fin, minutos):
         lineas.append(f"📍 <b>Zonas afectadas:</b> {emoji} {escape(texto_zonas(g['zonas']))}")
     lineas.append(f"🕐 {texto_periodo(ini, fin)}")
     lineas += [escape(c) for c in claves_alerta(a)]
-    lineas.append("Recomendaciones: están en el aviso completo publicado antes en este canal.")
+    lineas.append(f"🔗 Recomendaciones oficiales: {URL_ALERTAS_SMN}")
     return "\n".join(lineas)
 
 
@@ -805,20 +828,18 @@ def mensaje_simulacro():
         "<b>No hay ninguna alerta real.</b> Este mensaje sirve para comprobar que las notificaciones suenan en tu celular.\n"
         f"Enviado el {DIAS_CORTOS[ahora.weekday()]} {ahora:%d/%m} a las {ahora:%H:%M}.\n\n"
         "Así se ve una alerta (todo lo que sigue es un ejemplo):\n\n"
-        "⚡🟡 <b>ALERTA AMARILLA DEL SMN: TORMENTAS</b> (ejemplo)\n"
-        "📍 <b>Zonas afectadas:</b> 🟡 toda Misiones\n"
-        "🕐 <b>Cuándo:</b> hoy, de 18:00 a 23:59\n\n"
-        "⚠️ <b>Por qué:</b>\n"
-        "⚡ Tormentas con actividad eléctrica\n"
+        "⚡🟡 <b>ALERTA AMARILLA · TORMENTAS</b> (ejemplo)\n"
+        "📍 toda Misiones\n"
+        "🕐 Hoy 18:00 → 23:59\n"
+        "⚡ Actividad eléctrica\n"
         "💨 Ráfagas de hasta 70 km/h\n\n"
-        "✅ <b>Recomendaciones del SMN:</b>\n"
-        "1. Evitá salir.\n"
-        "2. Buscá refugio en un lugar cerrado.\n\n"
+        "✅ <b>Qué hacer (SMN):</b> ver el enlace oficial\n\n"
         "🔔 <b>¿Te sonó este mensaje?</b> Si NO sonó, revisá:\n"
         "• Que el canal no esté silenciado (tocá el nombre del canal y revisá Notificaciones).\n"
         "• Que Telegram tenga permiso para notificar y no esté limitado por el ahorro de batería.\n"
         "• Que el celular no esté en modo \"No molestar\".\n"
-        "El pronóstico de las 8 llega sin sonido a propósito: solo las alertas suenan."
+        "El pronóstico de las 8 llega sin sonido a propósito: solo las alertas suenan.\n"
+        f"🔗 Información oficial: {URL_ALERTAS_SMN}"
     )
 
 
@@ -898,8 +919,7 @@ AYUDA_BOT = ("Hola. Este bot publica en el canal el pronóstico y las alertas of
              "/alertas → te cuenta qué alertas hay y cómo está el clima (no publica nada)\n"
              "/revisar → lo mismo y además publica en el canal todas las alertas que encuentre\n"
              "/publicar → solo publica en el canal las alertas encontradas (o /publicar 2 para una sola)\n"
-             "/ceses → ceses de alerta pendientes de publicar (el bot te avisa antes de publicar un cese)\n"
-             "/publicarcese 1 → publica un cese pendiente · /descartarcese 1 → lo descarta\n"
+
              "/simulacro → manda al canal un aviso de PRUEBA con sonido (pide confirmación)\n\n"
              "La respuesta llega en la próxima revisión automática, en unos minutos.")
 
@@ -937,6 +957,10 @@ def enviar_clima_privado(destino, info):
 
 def gestionar_ceses(comando, texto, destino, estado, info, seguimiento):
     """/ceses, /publicarcese y /descartarcese."""
+    if not AVISAR_CESES:
+        enviar_telegram("Los avisos de cese de alerta están desactivados: el bot ya no los detecta ni los publica. "
+                        "Para saber si una alerta terminó, consultá " + URL_ALERTAS_SMN, chat_id=destino)
+        return
     ahora = datetime.now(UTC)
     pendientes = estado.get("_ceses", [])
     args = texto.split()[1:]
@@ -1207,7 +1231,8 @@ def revisar_alertas():
             continue
         if fin < ahora:
             if not rec.get("fin_avisado"):
-                terminadas.append((rec, fin))
+                if AVISAR_CESES:
+                    terminadas.append((rec, fin))
             if ahora - fin > timedelta(days=2):
                 del seguimiento[clave]
 
@@ -1242,7 +1267,7 @@ def revisar_alertas():
     por_confirmar = []
     for clave, rec in list(seguimiento.items()):
         fin = _a_local(rec.get("fin", ""))
-        if clave in vigentes or fin is None or fin <= ahora or rec.get("fin_avisado") or not seguros:
+        if clave in vigentes or fin is None or fin <= ahora or rec.get("fin_avisado") or not seguros or not AVISAR_CESES:
             continue
         evento = rec.get("evento", "").strip().lower()
         cancelada = any(i in cancelados for i in rec.get("ids", []))
@@ -1513,7 +1538,7 @@ def linea_semaforo(alertas):
     if activas:
         return f"{emoji} <b>Alerta {color} activa del SMN:</b> {escape(eventos)}. Ver el aviso completo."
     inicios = [i for _, p in en_ventana for i, _ in p if i > ahora]
-    cuando = f" desde {DIAS_CORTOS[min(inicios).weekday()]} {min(inicios):%d/%m %H:%M}" if inicios else ""
+    cuando = f" desde {_dia_rel(min(inicios), ahora.date()).lower()} {min(inicios):%H:%M}" if inicios else ""
     return f"{emoji} <b>Alerta {color} próxima del SMN:</b> {escape(eventos)}{cuando}. Ver el aviso completo."
 
 
@@ -1610,16 +1635,27 @@ def texto_resumen(infos):
     return "\n".join(lineas)
 
 
+def lineas_zonas_con_alerta(alertas):
+    """Una linea por color con las localidades que tienen alerta en las proximas horas."""
+    por_zona = alertas_de_hoy_por_zona(alertas)
+    lineas = []
+    for sev in sorted({g["sev"] for g in por_zona.values()}, key=lambda x: -ORDEN_SEVERIDAD.get(x, 0)):
+        zonas = [n for n, _, _ in PUNTOS if n in por_zona and por_zona[n]["sev"] == sev]
+        emoji, color = color_alerta(sev)
+        eventos = ", ".join(dict.fromkeys(por_zona[n]["evento"].lower() for n in zonas))
+        donde = "toda Misiones" if len(zonas) == len(PUNTOS) else ", ".join(zonas)
+        lineas.append(f"{emoji} {color.capitalize()}: {escape(donde)} ({escape(eventos)})")
+    return lineas
+
+
 def armar_mensajes(series, leads, horas, ciclo, desde, actualizacion, alertas=None):
-    """Lista de mensajes (normalmente uno; se divide si supera el limite de Telegram)."""
+    """Pronostico en un solo mensaje corto: alertas, viento fuerte, lluvia y temperaturas."""
     ahora = datetime.now(HUSO_ARG)
     dia_txt = f"{DIAS_CORTOS[ahora.weekday()]} {ahora:%d/%m}"
     if actualizacion:
-        titulo = f"🔄 <b>Actualización del pronóstico del SMN</b> ({dia_txt}, {desde} hs) - {NOMBRE_LUGAR}"
+        titulo = f"🔄 <b>{dia_txt} · Actualización del pronóstico SMN</b> ({desde} hs)"
     else:
-        titulo = f"📅 <b>Pronóstico del SMN</b> ({dia_txt}) - {NOMBRE_LUGAR}"
-    tramos = [f"{n} {max(ini, desde)}–{fin} h" for n, ini, fin in BLOQUES if fin > desde]
-    encabezado = titulo + "\n" + " · ".join(tramos)
+        titulo = f"📅 <b>{dia_txt} · Pronóstico SMN · {NOMBRE_LUGAR}</b>"
 
     infos = {}
     for nombre, _, _ in PUNTOS:          # el orden de PUNTOS es de mayor a menor cantidad de habitantes
@@ -1630,38 +1666,58 @@ def armar_mensajes(series, leads, horas, ciclo, desde, actualizacion, alertas=No
     if not infos:
         return None
 
-    hoy_por_zona = alertas_de_hoy_por_zona(alertas)
-    sin_datos_alertas = alertas is None or not alertas["leido"]
-
-    pie = ("<b>Colores de cada zona</b>\n"
-           "🟢 Sin alerta\n"
-           "🟡 Alerta amarilla\n"
-           "🟠 Alerta naranja\n"
-           "🔴 Alerta roja\n\n"
-           f"Fuente: modelo numérico oficial del SMN (ciclo {ciclo:%H} UTC, 4 km) y alertas oficiales del SMN.\n"
-           "ℹ️ El modelo no informa tormentas eléctricas ni ráfagas: eso lo avisa el SMN en sus alertas.")
-
-    arranque = [encabezado]
+    cabecera = [titulo]
     semaforo = linea_semaforo(alertas)
     if semaforo:
-        arranque.append(semaforo)
-    arranque.append(texto_resumen(infos))
-    mensajes, actual = [], "\n\n".join(arranque)
-    cabecera_cont = titulo + " (continuación)"
+        cabecera.append(semaforo)
+    cabecera += lineas_zonas_con_alerta(alertas)
+
+    novedades = set(alertas_de_hoy_por_zona(alertas))      # las localidades con alerta ya estan arriba
+    cuerpo = []
+
+    fuertes = []
     for nombre, info in infos.items():
-        g = hoy_por_zona.get(nombre)
-        if g:
-            emoji, color = color_alerta(g["sev"])
-            marca, alerta_hoy = emoji, f"alerta {color}: {g['evento'].lower()}"
-        else:
-            marca, alerta_hoy = ("⚪" if sin_datos_alertas else "🟢"), ""
-        b = texto_punto(nombre, info, marca, alerta_hoy)
-        if len(actual) + len(b) + 2 > MAX_CARACTERES_MENSAJE:
-            mensajes.append(actual)
-            actual = cabecera_cont
-        actual += "\n\n" + b
-    mensajes.append(actual + "\n\n" + pie)
-    return mensajes
+        cand = [(t["vmax"], t["dir"], t["nombre"]) for t in info["tramos"] if t["vmax"] is not None]
+        if cand:
+            v, d, tramo = max(cand, key=lambda x: x[0])
+            if v >= UMBRAL_VIENTO_FUERTE_KMH:
+                novedades.add(nombre)
+                fuertes.append(f"{escape(nombre)} {_num(v)} km/h" + (f" del {cardinal(d)}" if d is not None else "")
+                               + f" ({tramo.lower()})")
+    if fuertes:
+        cuerpo.append("💨 <b>Viento fuerte:</b> " + ", ".join(fuertes))
+    else:
+        todos = [t["vmax"] for info in infos.values() for t in info["tramos"] if t["vmax"] is not None]
+        if todos:
+            cuerpo.append(f"💨 Sin viento fuerte (máx. {_num(max(todos))} km/h)")
+
+    intensa, con_lluvia = [], []
+    for nombre, info in infos.items():
+        total = sum(t["lluvia"] for t in info["tramos"])
+        if total >= UMBRAL_LLUVIA_NOTABLE_MM:
+            novedades.add(nombre)
+            pico = max(info["tramos"], key=lambda t: t["lluvia"])
+            texto = f"{escape(nombre)} {_mm(total)} mm ({pico['nombre'].lower()})"
+            (intensa if max(t["lluvia_max"] for t in info["tramos"]) >= UMBRAL_LLUVIA_INTENSA_MMH else con_lluvia).append(texto)
+    if intensa:
+        cuerpo.append("🌧️ <b>Lluvia intensa:</b> " + ", ".join(intensa))
+    if con_lluvia:
+        cuerpo.append("🌧️ Lluvia: " + ", ".join(con_lluvia))
+    if not intensa and not con_lluvia:
+        cuerpo.append("🌧️ Sin lluvia prevista")
+
+    mins = [i["tmin"] for i in infos.values() if i["tmin"] is not None]
+    maxs = [i["tmax"] for i in infos.values() if i["tmax"] is not None]
+    if mins and maxs:
+        cuerpo.append(f"🌡️ {_rango(min(mins), max(maxs)).replace('–', ' a ')} °C")
+
+    calmas = [n for n in infos if n not in novedades]
+    if calmas and len(calmas) < len(infos):
+        cuerpo.append("✅ Sin novedades: " + ", ".join(escape(n) for n in calmas))
+
+    pie = ["ℹ️ El modelo no informa tormentas eléctricas ni ráfagas: eso lo avisan las alertas del SMN.",
+           f"🔗 Alertas y recomendaciones oficiales: {URL_ALERTAS_SMN}"]
+    return ["\n".join(cabecera) + "\n\n" + "\n".join(cuerpo) + "\n\n" + "\n".join(pie)]
 
 
 def calcular_pronostico(actualizacion=False, alertas=None):
